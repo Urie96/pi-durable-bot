@@ -1209,11 +1209,23 @@ export class FeishuChannel implements ChannelAdapter {
     } catch {
       return;
     }
-    if (!("doc" in parsed) || !parsed.comment?.replyId) return;
+    if (!("doc" in parsed) || !parsed.comment) return;
     const { doc, comment } = parsed;
+    const replyId = comment.replyId ?? (await this.#rootReplyOf(doc, comment.commentId));
+    if (!replyId) return;
     await this.#api("POST", `/drive/v2/files/${encodeURIComponent(doc.fileToken)}/comments/reaction`, { file_type: doc.fileType }, {
-      body: { action: remove ? "delete" : "add", reaction_type: WORKING_EMOJI, reply_id: comment.replyId },
+      body: { action: remove ? "delete" : "add", reaction_type: WORKING_EMOJI, reply_id: replyId },
     });
+  }
+
+  /** The reply that carries a comment itself, the one a comment's reaction goes on: https://open.feishu.cn/document/server-docs/docs/drive-v1/comment/list-reply */
+  async #rootReplyOf(file: DocFile, commentId: string): Promise<string | undefined> {
+    const data = (await this.#api("GET", `/drive/v1/files/${encodeURIComponent(file.fileToken)}/comments/${encodeURIComponent(commentId)}/replies`, {
+      file_type: file.fileType,
+      page_size: 1,
+    })) as { items?: CommentReply[] };
+    const root = data.items?.[0]?.reply_id;
+    return typeof root === "string" && root ? root : undefined;
   }
 
   #isMessage(address: Address): boolean {
