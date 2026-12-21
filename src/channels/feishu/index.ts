@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { setTimeout as sleep } from "node:timers/promises";
 import { EventDispatcher, type HttpInstance, type HttpRequestOptions, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
-import { type Address, type ChannelAdapter, type ChannelConfig, type ChannelEnv, type ChannelSink, type FileInfo, type Happening, NotSent, type PersonInfo, type PlaceInfo, type SentMessage, Unclear } from "../../core/channel.ts";
+import { type Address, type ChannelAdapter, type ChannelConfig, type ChannelEnv, type ChannelSink, type FileInfo, type Happening, NotSent, type PersonInfo, type PlaceInfo, type SentMessage, Unclear, type WorkingSign } from "../../core/channel.ts";
 import { expandHome, readSecrets, writeState } from "../../core/env-file.ts";
 import { onceId } from "../../core/forms.ts";
 import { CatchUp, type CatchUpRecord, readCatchUp } from "../catch-up.ts";
@@ -143,6 +143,8 @@ const DOMAINS: Record<string, string> = { feishu: "https://open.feishu.cn", lark
 const MAX_POST_BYTES = 30 * 1024;
 const REMEMBER_MESSAGES = 20_000;
 const COMMENT_PAGES = 3;
+/** The reaction the bot puts on a message it works on, since Feishu shows no typing indicator: https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce */
+const WORKING_EMOJI = "Typing";
 const COMMENT_TEXT_UNREAD = "(the comment's text could not be read: GET /open-apis/drive/v1/files/<file token>/comments?file_type=<file type> with call gives it)";
 const REMEMBER_REACTIONS = 5_000;
 const NAME_RETRY_MS = 24 * 60 * 60_000;
@@ -1148,6 +1150,32 @@ export class FeishuChannel implements ChannelAdapter {
 
   async findSent(): Promise<SentMessage | undefined> {
     return undefined;
+  }
+
+  /**
+   * A person sees a bot working by the Typing reaction on the message it answers, which goes away when it is done:
+   * Feishu has no typing indicator of its own, and a reaction is what a person would use anyway.
+   * https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create
+   */
+  readonly working: WorkingSign = {
+    every: 60_000,
+    show: async (at: Address): Promise<void> => {
+      if (!this.#isMessage(at)) return;
+      await this.react(at, WORKING_EMOJI, false);
+    },
+    stop: async (at: Address): Promise<void> => {
+      if (!this.#isMessage(at)) return;
+      await this.react(at, WORKING_EMOJI, true);
+    },
+  };
+
+  #isMessage(address: Address): boolean {
+    try {
+      const parsed = this.#parse(address);
+      return "chat" in parsed && parsed.message !== undefined;
+    } catch {
+      return false;
+    }
   }
 
   async react(message: Address, emoji: string, remove: boolean): Promise<void> {

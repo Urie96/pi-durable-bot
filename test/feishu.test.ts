@@ -803,6 +803,29 @@ describe("Feishu channel: sending", () => {
     await expect(channel.react(`feishu:#${GROUP}/om_3`, "nope", false)).rejects.toThrow(/code 231001.*THUMBSUP.*emojis-introduce/);
   });
 
+  it("shows it is working with the Typing reaction on the message it answers, and takes it away when done", async () => {
+    const { channel, fake } = await connect();
+    let added = 0;
+    fake.route("POST", "/im/v1/messages/(om_\\w+)/reactions", (request) => ({
+      reaction_id: `r${++added}`,
+      operator: { operator_id: fake.appId, operator_type: "app" },
+      reaction_type: request.body.reaction_type,
+    }));
+    fake.route("DELETE", "/im/v1/messages/(om_\\w+)/reactions/(\\w+)", () => ({}));
+
+    await channel.working!.show(`feishu:#${GROUP}/om_7`);
+    expect(fake.requested("POST", "/im/v1/messages/om_7/reactions")[0]!.body).toEqual({ reaction_type: { emoji_type: "Typing" } });
+    await channel.working!.show(`feishu:#${GROUP}/om_7`);
+    expect(fake.requested("POST", "/im/v1/messages/om_7/reactions")).toHaveLength(1);
+
+    await channel.working!.stop!(`feishu:#${GROUP}/om_7`);
+    expect(fake.requested("DELETE", "/im/v1/messages/om_7/reactions/r1")).toHaveLength(1);
+
+    await channel.working!.show(`${DOC_PLACE}/${COMMENT}`);
+    await channel.working!.stop!(`${DOC_PLACE}/${COMMENT}`);
+    expect(fake.requested("POST", "/im/v1/messages")).toEqual([]);
+  });
+
   it("calls any API with the token kept inside, uploads a local file, and stores a message it posts as the bot's own", async () => {
     const { channel, fake, events, sending, dir } = await connect();
     fake.route("GET", "/im/v1/chats/oc_x/members", (request) => ({ items: [{ member_id: ALICE, name: "Alice" }], page_size: request.query.get("page_size") }));
