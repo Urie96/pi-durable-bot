@@ -831,9 +831,12 @@ describe("Feishu channel: sending", () => {
     await channel.working!.stop!(`feishu:#${GROUP}/om_7`);
     expect(fake.requested("DELETE", "/im/v1/messages/om_7/reactions/r1")).toHaveLength(1);
 
-    await channel.working!.show(`${DOC_PLACE}/${COMMENT}`);
-    await channel.working!.stop!(`${DOC_PLACE}/${COMMENT}`);
+    fake.route("POST", `/drive/v2/files/${DOC}/comments/reaction`, () => ({}));
+    await channel.working!.show(`${DOC_PLACE}/${COMMENT}/${FIRST}`);
     expect(fake.requested("POST", "/im/v1/messages")).toEqual([]);
+    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[0]!.body).toEqual({ action: "add", reaction_type: "Typing", reply_id: FIRST });
+    await channel.working!.stop!(`${DOC_PLACE}/${COMMENT}/${FIRST}`);
+    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[1]!.body).toEqual({ action: "delete", reaction_type: "Typing", reply_id: FIRST });
   });
 
   it("calls any API with the token kept inside, uploads a local file, and stores a message it posts as the bot's own", async () => {
