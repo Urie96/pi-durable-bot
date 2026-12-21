@@ -839,6 +839,19 @@ describe("Feishu channel: sending", () => {
     expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[1]!.body).toEqual({ action: "delete", reaction_type: "Typing", reply_id: FIRST });
   });
 
+  it("puts the Typing reaction on the very reply whose comment notice woke the bot", async () => {
+    const { channel, fake, push } = await connect();
+    fake.route("GET", `/drive/v1/files/${DOC}/comments`, () => ({ items: [{ comment_id: COMMENT, quote: "第 3 行", reply_list: { replies: [{ reply_id: FIRST, user_id: ALICE, create_time: TIME, content: { elements: [{ type: "text_run", text_run: { text: "麻烦看下" } }] } }] } }], has_more: false }));
+    fake.route("GET", `/docx/v1/documents/${DOC}`, () => ({ document: { document_id: DOC, title: "小荷周报" } }));
+    fake.route("POST", `/drive/v2/files/${DOC}/comments/reaction`, () => ({}));
+    const { stored } = await push([pushed("drive.notice.comment_add_v1", { file_token: DOC, file_type: "docx", comment_id: COMMENT, reply_id: FIRST, is_mentioned: true, from_open_id: ALICE, to_open_id: "ou_bot" })]);
+    await channel.translate(stored[0]!.raw);
+
+    await channel.working!.show(`${DOC_PLACE}/${COMMENT}`);
+    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[0]!.body).toEqual({ action: "add", reaction_type: "Typing", reply_id: FIRST });
+    expect(fake.requested("GET", `/drive/v1/files/${DOC}/comments/${COMMENT}/replies`)).toEqual([]);
+  });
+
   it("puts the Typing reaction on the newest reply of a comment when the wake names only the comment", async () => {
     const { channel, fake } = await connect();
     fake.route("POST", `/drive/v2/files/${DOC}/comments/reaction`, () => ({}));

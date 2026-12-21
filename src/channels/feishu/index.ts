@@ -715,6 +715,7 @@ export class FeishuChannel implements ChannelAdapter {
     const who = commentWhoOf(e);
     const by = who ? await this.#personInfo(who) : undefined;
     const thread = this.docThread(file, comment.commentId);
+    if (comment.replyId && by !== undefined && by.address !== this.me?.address) this.#lastWakeReply.set(thread, comment.replyId);
     return {
       kind: "message",
       at: millis(found?.reply?.create_time) ?? at,
@@ -1179,6 +1180,8 @@ export class FeishuChannel implements ChannelAdapter {
    * https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create
    */
   readonly #workingOn = new Map<Address, string>();
+  /** The reply whose comment notice woke the bot, by the comment's thread, which is the reply a person waits on: https://open.feishu.cn/document/server-docs/docs/drive-v1/comment/list-reply */
+  readonly #lastWakeReply = new Map<Address, string>();
 
   readonly working: WorkingSign = {
     every: 60_000,
@@ -1208,7 +1211,7 @@ export class FeishuChannel implements ChannelAdapter {
     const { doc, comment } = parsed;
     const on = this.#workingOn.get(at);
     if (remove && on === undefined) return;
-    const replyId = on ?? comment.replyId ?? (await this.#newestReplyOf(doc, comment.commentId));
+    const replyId = on ?? comment.replyId ?? this.#lastWakeReply.get(this.docThread(doc, comment.commentId)) ?? (await this.#newestReplyOf(doc, comment.commentId));
     if (!replyId) return;
     if (remove) this.#workingOn.delete(at);
     else this.#workingOn.set(at, replyId);
