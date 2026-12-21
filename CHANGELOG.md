@@ -37,6 +37,13 @@ Pots runs on pi 1.11.0, so a bot can use Claude Opus 5.6 and Sonnet 5.6. And a b
 - **A login refreshed while Pots stops is kept.** The gateway now waits, for a limited time, until pi has saved credentials it is refreshing; a new refresh token could be lost when the stop came during a refresh.
 - **Memory paths follow pi's file tools.** pi 1.11.0 takes a path as written (a leading `@`, Unicode spaces); Pots' memory checks now look at the same file.
 
+## Unreleased
+
+A bot on Feishu or Lark hears the comments people leave on a cloud document, and answers in them.
+
+### Added
+- **Feishu/Lark: a comment in a cloud document reaches the bot.** When someone mentions a Feishu bot in a comment on a document, spreadsheet or bitable, or replies in one of its comment threads, the bot wakes with the comment's text, the text it is on (its `quote`) and the document as its place, and its answer goes back into that comment's thread. Feishu's event body has no text, so Pots reads it with the comments API. This comes over the channel's existing long connection: no second connection and no extra process. The addresses are `feishu:doc/<file type>/<file token>` for the document, `…/<comment ID>` for the comment and `…/<comment ID>/<reply ID>` for a reply. The event `drive.notice.comment_add_v1` and the scope `docs:document.comment:read` are new: an existing app needs both in a new version, which a tenant admin approves. Feishu notifies the bot of a document's comments only when the app may read that document, such as by being one of its collaborators. Pots names the document with its title where the app may read that kind (`docx:document:readonly`, `sheets:spreadsheet:readonly`, `bitable:app:readonly`), and with its file token otherwise.
+
 ## 0.9.10 (2026-12-21)
 
 One bot can now mention a useful Pots update in your chat. With your OK, it updates and restarts Pots, also on macOS and Windows. An email reaches the bot with every line the sender wrote, and bold next to Chinese punctuation shows as bold on Slack. And fixes from a week of code checks and from @yakumo-hx's reports: Telegram sends that never ended, links that said "This link does not work" while the bot restarted, the Windows service stop, file names Windows refuses, and more.
