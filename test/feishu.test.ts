@@ -839,6 +839,20 @@ describe("Feishu channel: sending", () => {
     expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[1]!.body).toEqual({ action: "delete", reaction_type: "Typing", reply_id: FIRST });
   });
 
+  it("puts the Typing reaction on a comment's own reply when only the comment is known", async () => {
+    const { channel, fake } = await connect();
+    fake.route("POST", `/drive/v2/files/${DOC}/comments/reaction`, () => ({}));
+    fake.route("GET", `/drive/v1/files/${DOC}/comments/${COMMENT}/replies`, () => ({ items: [{ reply_id: FIRST, user_id: ALICE, create_time: TIME }], has_more: false }));
+    const at = `${DOC_PLACE}/${COMMENT}`;
+
+    await channel.working!.show(at);
+    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[0]!.body).toEqual({ action: "add", reaction_type: "Typing", reply_id: FIRST });
+    expect(fake.requested("GET", `/drive/v1/files/${DOC}/comments/${COMMENT}/replies`)[0]!.query.get("page_size")).toBe("1");
+
+    await channel.working!.stop!(at);
+    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[1]!.body).toEqual({ action: "delete", reaction_type: "Typing", reply_id: FIRST });
+  });
+
   it("calls any API with the token kept inside, uploads a local file, and stores a message it posts as the bot's own", async () => {
     const { channel, fake, events, sending, dir } = await connect();
     fake.route("GET", "/im/v1/chats/oc_x/members", (request) => ({ items: [{ member_id: ALICE, name: "Alice" }], page_size: request.query.get("page_size") }));
