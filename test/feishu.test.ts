@@ -850,18 +850,24 @@ describe("Feishu channel: sending", () => {
     expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[1]!.body).toEqual({ action: "delete", reaction_type: "Typing", reply_id: FIRST });
   });
 
-  it("puts the Typing reaction on a comment's own reply when only the comment is known", async () => {
+  it("puts the Typing reaction on the newest reply of a comment when the wake names only the comment", async () => {
     const { channel, fake } = await connect();
     fake.route("POST", `/drive/v2/files/${DOC}/comments/reaction`, () => ({}));
-    fake.route("GET", `/drive/v1/files/${DOC}/comments/${COMMENT}/replies`, () => ({ items: [{ reply_id: FIRST, user_id: ALICE, create_time: TIME }], has_more: false }));
+    fake.route("GET", `/drive/v1/files/${DOC}/comments/${COMMENT}/replies`, () => ({
+      items: [
+        { reply_id: FIRST, user_id: ALICE, create_time: TIME },
+        { reply_id: SECOND, user_id: BOB, create_time: TIME + 60_000 },
+      ],
+      has_more: false,
+    }));
     const at = `${DOC_PLACE}/${COMMENT}`;
 
     await channel.working!.show(at);
-    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[0]!.body).toEqual({ action: "add", reaction_type: "Typing", reply_id: FIRST });
-    expect(fake.requested("GET", `/drive/v1/files/${DOC}/comments/${COMMENT}/replies`)[0]!.query.get("page_size")).toBe("1");
+    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[0]!.body).toEqual({ action: "add", reaction_type: "Typing", reply_id: SECOND });
 
     await channel.working!.stop!(at);
-    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[1]!.body).toEqual({ action: "delete", reaction_type: "Typing", reply_id: FIRST });
+    expect(fake.requested("POST", `/drive/v2/files/${DOC}/comments/reaction`)[1]!.body).toEqual({ action: "delete", reaction_type: "Typing", reply_id: SECOND });
+    expect(fake.requested("GET", `/drive/v1/files/${DOC}/comments/${COMMENT}/replies`)).toHaveLength(1);
   });
 
   it("calls any API with the token kept inside, uploads a local file, and stores a message it posts as the bot's own", async () => {

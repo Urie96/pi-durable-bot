@@ -1185,6 +1185,8 @@ export class FeishuChannel implements ChannelAdapter {
    * Feishu has no typing indicator of its own, and a reaction is what a person would use anyway.
    * https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create
    */
+  readonly #workingOn = new Map<Address, string>();
+
   readonly working: WorkingSign = {
     every: 60_000,
     show: async (at: Address): Promise<void> => {
@@ -1211,21 +1213,36 @@ export class FeishuChannel implements ChannelAdapter {
     }
     if (!("doc" in parsed) || !parsed.comment) return;
     const { doc, comment } = parsed;
-    const replyId = comment.replyId ?? (await this.#rootReplyOf(doc, comment.commentId));
+    const on = this.#workingOn.get(at);
+    if (remove && on === undefined) return;
+    const replyId = on ?? comment.replyId ?? (await this.#newestReplyOf(doc, comment.commentId));
     if (!replyId) return;
+    if (remove) this.#workingOn.delete(at);
+    else this.#workingOn.set(at, replyId);
     await this.#api("POST", `/drive/v2/files/${encodeURIComponent(doc.fileToken)}/comments/reaction`, { file_type: doc.fileType }, {
       body: { action: remove ? "delete" : "add", reaction_type: WORKING_EMOJI, reply_id: replyId },
     });
   }
 
-  /** The reply that carries a comment itself, the one a comment's reaction goes on: https://open.feishu.cn/document/server-docs/docs/drive-v1/comment/list-reply */
-  async #rootReplyOf(file: DocFile, commentId: string): Promise<string | undefined> {
-    const data = (await this.#api("GET", `/drive/v1/files/${encodeURIComponent(file.fileToken)}/comments/${encodeURIComponent(commentId)}/replies`, {
-      file_type: file.fileType,
-      page_size: 1,
-    })) as { items?: CommentReply[] };
-    const root = data.items?.[0]?.reply_id;
-    return typeof root === "string" && root ? root : undefined;
+  /**
+   * The reply a comment's reaction goes on: the one that was written last, the one whose writer waits for the bot, and
+   * the one a person looks at: https://open.feishu.cn/document/server-docs/docs/drive-v1/comment/list-reply
+   */
+  async #newestReplyOf(file: DocFile, commentId: string): Promise<string | undefined> {
+    let newest: string | undefined;
+    for (let page = 0, token = ""; page < COMMENT_PAGES; page++) {
+      const query = { file_type: file.fileType, page_size: PAGE_SIZE, ...(token ? { page_token: token } : {}) };
+      const data = (await this.#api("GET", `/drive/v1/files/${encodeURIComponent(file.fileToken)}/comments/${encodeURIComponent(commentId)}/replies`, query)) as {
+        items?: CommentReply[];
+        has_more?: boolean;
+        page_token?: string;
+      };
+      const last = data.items?.at(-1)?.reply_id;
+      if (typeof last === "string" && last) newest = last;
+      if (data.has_more !== true || !data.page_token) break;
+      token = data.page_token;
+    }
+    return newest;
   }
 
   #isMessage(address: Address): boolean {
