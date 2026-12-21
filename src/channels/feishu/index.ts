@@ -1188,14 +1188,33 @@ export class FeishuChannel implements ChannelAdapter {
   readonly working: WorkingSign = {
     every: 60_000,
     show: async (at: Address): Promise<void> => {
-      if (!this.#isMessage(at)) return;
-      await this.react(at, WORKING_EMOJI, false);
+      if (this.#isMessage(at)) await this.react(at, WORKING_EMOJI, false);
+      else await this.#reactToComment(at, false);
     },
     stop: async (at: Address): Promise<void> => {
-      if (!this.#isMessage(at)) return;
-      await this.react(at, WORKING_EMOJI, true);
+      if (this.#isMessage(at)) await this.react(at, WORKING_EMOJI, true);
+      else await this.#reactToComment(at, true);
     },
   };
+
+  /**
+   * A comment takes a reaction on the reply that carries it, which is what says the bot is working there: the same
+   * sign as on a message, in the one place a comment puts it. The API is v2, unlike the v1 the comments use:
+   * https://open.feishu.cn/document/server-docs/docs/drive-v1/comment/reaction
+   */
+  async #reactToComment(at: Address, remove: boolean): Promise<void> {
+    let parsed: { chat: string; message?: string } | { user: string } | { doc: DocFile; comment?: { commentId: string; replyId?: string } };
+    try {
+      parsed = this.#parse(at);
+    } catch {
+      return;
+    }
+    if (!("doc" in parsed) || !parsed.comment?.replyId) return;
+    const { doc, comment } = parsed;
+    await this.#api("POST", `/drive/v2/files/${encodeURIComponent(doc.fileToken)}/comments/reaction`, { file_type: doc.fileType }, {
+      body: { action: remove ? "delete" : "add", reaction_type: WORKING_EMOJI, reply_id: comment.replyId },
+    });
+  }
 
   #isMessage(address: Address): boolean {
     try {
