@@ -413,7 +413,10 @@ export class FeishuChannel implements ChannelAdapter {
         return { id: `card:${header.event_id}`, raw: { source: "event", event } };
       case "drive.notice.comment_add_v1": {
         const comment = e as CommentEvent;
-        if (!comment.file_token || !comment.comment_id) return undefined;
+        if (!comment.file_token || !comment.comment_id) {
+          this.#sink?.log("document comment event without a document or a comment; Feishu's event body is not the one expected", { event: Object.keys(comment ?? {}) });
+          return undefined;
+        }
         return { id: `comment:${comment.comment_id}:${comment.reply_id ?? ""}`, raw: { source: "event", event } };
       }
       case "im.chat.member.bot.added_v1":
@@ -426,6 +429,8 @@ export class FeishuChannel implements ChannelAdapter {
         this.#learnChatEvent(type, e);
         return { id: `${type}:${header.event_id}`, raw: { source: "event", event } };
       default:
+        // An event nobody handles is said out loud, so that one the app subscribed to is not lost without a trace: https://open.feishu.cn/document/server-docs/event-subscription-guide/event-list
+        this.#sink?.log("event of a kind this channel does not handle", { type, body: Object.keys(e ?? {}) });
         return undefined;
     }
   }
