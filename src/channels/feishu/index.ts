@@ -108,6 +108,28 @@ interface CommentEvent {
   to_open_id?: string;
   notice_type?: string;
   tenant_key?: string;
+  /** Feishu sends the document of a comment notice here rather than at the top, next to the comment it belongs to: https://open.feishu.cn/document/server-docs/docs/drive-v1/event/comment-notice */
+  notice_meta?: {
+    file_token?: string;
+    file_type?: string;
+    notice_type?: string;
+    from_open_id?: string;
+    from_user_id?: string;
+    to_open_id?: string;
+    to_user_id?: string;
+  };
+  visibility?: string;
+}
+
+/** A comment notice carries the document at the top of its event or inside notice_meta: https://open.feishu.cn/document/server-docs/docs/drive-v1/event/comment-notice */
+function commentFileOf(comment: CommentEvent): { fileType: string; fileToken: string } | undefined {
+  const fileToken = comment.file_token ?? comment.notice_meta?.file_token;
+  if (!fileToken) return undefined;
+  return { fileType: comment.file_type ?? comment.notice_meta?.file_type ?? "docx", fileToken };
+}
+
+function commentWhoOf(comment: CommentEvent): string | undefined {
+  return comment.from_open_id ?? comment.notice_meta?.from_open_id;
 }
 
 interface Message {
@@ -409,8 +431,8 @@ export class FeishuChannel implements ChannelAdapter {
         return { id: `card:${header.event_id}`, raw: { source: "event", event } };
       case "drive.notice.comment_add_v1": {
         const comment = e as CommentEvent;
-        if (!comment.file_token || !comment.comment_id) {
-          this.#sink?.log("document comment event without a document or a comment; Feishu's event body is not the one expected", { event: Object.keys(comment ?? {}) });
+        if (!commentFileOf(comment) || !comment.comment_id) {
+          this.#sink?.log("document comment event without a document or a comment; Feishu's event body is not the one expected", { event: JSON.stringify(e).slice(0, 2000) });
           return undefined;
         }
         return { id: `comment:${comment.comment_id}:${comment.reply_id ?? ""}`, raw: { source: "event", event } };
@@ -686,11 +708,12 @@ export class FeishuChannel implements ChannelAdapter {
    * https://open.feishu.cn/api-explorer?project=drive&resource=file.comment&apiName=list&version=v1
    */
   async #comment(e: CommentEvent, at: number): Promise<Happening | undefined> {
-    if (!e.file_token || !e.comment_id) return undefined;
-    const file: DocFile = { fileType: e.file_type ?? "docx", fileToken: e.file_token };
+    const file = commentFileOf(e);
+    if (!file || !e.comment_id) return undefined;
     const comment = { commentId: e.comment_id, ...(e.reply_id ? { replyId: e.reply_id } : {}) };
     const found = await this.#commentOf(file, comment);
-    const by = e.from_open_id ? await this.#personInfo(e.from_open_id) : undefined;
+    const who = commentWhoOf(e);
+    const by = who ? await this.#personInfo(who) : undefined;
     const thread = this.docThread(file, comment.commentId);
     return {
       kind: "message",
