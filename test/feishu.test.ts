@@ -510,6 +510,27 @@ describe("Feishu channel: receiving", () => {
 });
 
 describe("Feishu channel: document comments", () => {
+  it("reads the document of a comment notice that Feishu sends inside notice_meta", async () => {
+    const { fake, channel, push } = await connect();
+    fake.route("GET", `/drive/v1/files/${DOC}/comments`, () => ({
+      items: [{ comment_id: COMMENT, quote: "第 3 行：用户投诉", reply_list: { replies: [{ reply_id: FIRST, user_id: ALICE, create_time: TIME, content: { elements: [{ type: "text_run", text_run: { text: "现在能看到了吗" } }] } }] } }],
+      has_more: false,
+    }));
+    fake.route("GET", `/docx/v1/documents/${DOC}`, () => ({ document: { document_id: DOC, title: "小荷周报" } }));
+    const { stored } = await push([
+      pushed("drive.notice.comment_add_v1", {
+        comment_id: COMMENT,
+        reply_id: FIRST,
+        is_mentioned: true,
+        visibility: "partial",
+        notice_meta: { file_token: DOC, file_type: "docx", from_open_id: ALICE },
+      }),
+    ]);
+    expect(stored).toHaveLength(1);
+    const [h] = await channel.translate(stored[0]!.raw);
+    expect(h).toMatchObject({ kind: "message", place: { address: DOC_PLACE, name: "小荷周报" }, text: "现在能看到了吗", mentionsMe: true, person: { address: `feishu:@${ALICE}` } });
+  });
+
   const typed = (value: string) => ({ type: "text_run", text_run: { text: value } });
 
   const notice = (fields: Record<string, unknown> = {}) =>
