@@ -51,6 +51,7 @@ const WAIT = `setsid ${stay("outside.pid")} > /dev/null 2>&1 & ${stay("waited.pi
  * and drops an argument that starts with $ when the rest is not a variable name (https://github.com/systemd/systemd/blob/v258/src/basic/env-util.c#L915-L951).
  */
 const DOLLARS = `f=report.txt; echo "\${f%.txt} \${#f} $$ $(cat /proc/self/cgroup)" > dollars.txt`;
+const OWN_AND_CHILD_OOM_SCORE = `echo "$(cat /proc/$$/oom_score_adj) $(cat /proc/self/oom_score_adj)"`;
 const LEADING_DOLLAR = `$BASH -c 'echo "\${0##*/} $$ $(cat /proc/self/cgroup)"' > leading.txt`;
 
 function script(request: FakeRequest): FakeReply {
@@ -59,6 +60,9 @@ function script(request: FakeRequest): FakeReply {
   if (last.content.includes("leave one running")) return { call: { name: "bash", arguments: { command: LEAVE } } };
   if (last.content.includes("wait long")) return { call: { name: "bash", arguments: { command: WAIT } } };
   if (last.content.includes("where are you")) return { call: { name: "bash", arguments: { command: "cat /proc/self/cgroup > where.txt" } } };
+  if (last.content.includes("score in bash")) return { call: { name: "bash", arguments: { command: `${OWN_AND_CHILD_OOM_SCORE} > bash.txt` } } };
+  if (last.content.includes("score on screen")) return { call: { name: "screen", arguments: { command: `${OWN_AND_CHILD_OOM_SCORE} > screen.txt` } } };
+  if (last.content.includes("say your score")) return { call: { name: "bash", arguments: { command: OWN_AND_CHILD_OOM_SCORE } } };
   if (last.content.includes("dollars")) return { call: { name: "bash", arguments: { command: DOLLARS } } };
   return { text: "done" };
 }
@@ -74,6 +78,7 @@ const alive = (pid: number) => {
 const pids = (file: string) =>
   existsSync(join(gateway.botDir, "workspace", file)) ? readFileSync(join(gateway.botDir, "workspace", file), "utf8").split("\n").filter(Boolean).map(Number) : [];
 const pid = (file: string) => pids(file)[0]!;
+const oomScoreFile = () => `/proc/${readFileSync(join(gateway.home, "gateway.pid"), "utf8").trim()}/oom_score_adj`;
 const key = () => gateway.slice.slice("app-pots-".length, -".slice".length);
 
 /** The shell empties a file it opens with `>` before the command writes (https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_07_02). */
@@ -102,6 +107,43 @@ async function leaveAndWait(): Promise<void> {
   await waitFor(() => wakes(model).length === 1 && agentRequests(model).at(-1)?.messages.at(-1)?.role === "tool", { what: "the command to return" });
   gateway.say("dm-alice", "alice", "wait long");
   await waitFor(() => pids("waited.pid").length === 1 && pids("outside.pid").length === 1, { what: "the command that runs on" });
+}
+
+interface Service {
+  readonly unit: string;
+  readonly systemctl: (...args: string[]) => string;
+  readonly potsOk: (...args: string[]) => Promise<void>;
+}
+
+async function asService(use: (service: Service) => Promise<void>): Promise<void> {
+  const unit = `pots-test-${randomUUID().slice(0, 8)}.service`;
+  const systemctl = (...args: string[]) => execFileSync("systemctl", ["--user", ...args], { encoding: "utf8", timeout: 60_000 });
+  const env = Object.entries({ ...process.env, POTS_HOME: gateway.home, PI_CODING_AGENT_DIR: join(gateway.home, "pi"), NO_COLOR: "1" }).flatMap(([name, value]) =>
+    value === undefined || /^(DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|_)$/.test(name) || /\n/.test(value) ? [] : [`--setenv=${name}=${value}`],
+  );
+  execFileSync("systemd-run", ["--user", "--quiet", "--collect", `--unit=${unit}`, "-p", "UnsetEnvironment=DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS", ...env, process.execPath, POTS, "start"], { timeout: 10_000 });
+  try {
+    const potsOk = async (...args: string[]) => {
+      const result = await gateway.run(args);
+      if (result.status !== 0) throw new Error(result.stderr);
+    };
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      try {
+        await potsOk("routine", "add", "leave", "--every", "1s", "--run", `[ -e left ] || { : > left; ${LEAVE}; }`);
+        break;
+      } catch (error) {
+        if (Date.now() > deadline) throw error;
+        await pause(200);
+      }
+    }
+    await use({ unit, systemctl, potsOk });
+  } finally {
+    try {
+      execFileSync("systemctl", ["--user", "stop", unit], { stdio: "ignore", timeout: 60_000 });
+    } catch {
+    }
+  }
 }
 
 describe.runIf(SCOPES)("commands in systemd scopes", { timeout: 60_000 }, () => {
@@ -141,6 +183,30 @@ describe.runIf(SCOPES)("commands in systemd scopes", { timeout: 60_000 }, () => 
     } finally {
       rmSync(bin, { recursive: true, force: true });
     }
+  });
+
+  it("has the kernel stop each command, and what it starts, before the gateway when memory runs out", async () => {
+    model = await startFakeModel(script);
+    gateway = new TestGateway({ model });
+    const file = join(gateway.botDir, "bot.json");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), screen: { DISPLAY: ":4243" } }));
+    await gateway.start();
+    const score = Number(readFileSync(oomScoreFile(), "utf8")) + 200;
+    gateway.say("dm-alice", "alice", "score in bash");
+    expect(await written("bash.txt", "the bash command")).toBe(`${score} ${score}\n`);
+    gateway.say("dm-alice", "alice", "score on screen");
+    expect(await written("screen.txt", "the screen command")).toBe(`${score} ${score}\n`);
+    expect((await gateway.run(["routine", "add", "score", "--every", "1s", "--run", `${OWN_AND_CHILD_OOM_SCORE} > routine.txt`])).status).toBe(0);
+    expect(await written("routine.txt", "the routine's command")).toBe(`${score} ${score}\n`);
+    expect((await gateway.run(["routine", "remove", "score"])).status).toBe(0);
+  });
+
+  it("runs a command as before, and says nothing, where its oom_score_adj cannot be raised", async () => {
+    await setUp();
+    writeFileSync(oomScoreFile(), "1000");
+    gateway.say("dm-alice", "alice", "say your score");
+    await waitFor(() => agentRequests(model).at(-1)?.messages.at(-1)?.role === "tool", { what: "the command to return" });
+    expect(agentRequests(model).at(-1)!.messages.at(-1)!.content).toBe("1000 1000\n");
   });
 
   it("after a crash, stops the commands it waited on, and the next wake tells what commands left running", async () => {
@@ -183,27 +249,7 @@ describe.runIf(SCOPES)("commands in systemd scopes", { timeout: 60_000 }, () => 
   it("as a systemd service: a restart keeps what commands left running, a stop on purpose ends it", async () => {
     model = await startFakeModel(script);
     gateway = new TestGateway({ model });
-    const unit = `pots-test-${randomUUID().slice(0, 8)}.service`;
-    const systemctl = (...args: string[]) => execFileSync("systemctl", ["--user", ...args], { encoding: "utf8", timeout: 60_000 });
-    const env = Object.entries({ ...process.env, POTS_HOME: gateway.home, PI_CODING_AGENT_DIR: join(gateway.home, "pi"), NO_COLOR: "1" }).flatMap(([name, value]) =>
-      value === undefined || /^(DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|_)$/.test(name) || /\n/.test(value) ? [] : [`--setenv=${name}=${value}`],
-    );
-    execFileSync("systemd-run", ["--user", "--quiet", "--collect", `--unit=${unit}`, "-p", "UnsetEnvironment=DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS", ...env, process.execPath, POTS, "start"], { timeout: 10_000 });
-    try {
-      const potsOk = async (...args: string[]) => {
-        const result = await gateway.run(args);
-        if (result.status !== 0) throw new Error(result.stderr);
-      };
-      const deadline = Date.now() + 20_000;
-      for (;;) {
-        try {
-          await potsOk("routine", "add", "leave", "--every", "1s", "--run", `[ -e left ] || { : > left; ${LEAVE}; }`);
-          break;
-        } catch (error) {
-          if (Date.now() > deadline) throw error;
-          await pause(200);
-        }
-      }
+    await asService(async ({ unit, systemctl, potsOk }) => {
       await potsOk("routine", "add", "wait", "--every", "1s", "--run", `[ -e waited ] || { : > waited; ${WAIT}; }`);
       await waitFor(() => pids("left.pid").length === 1 && pids("waited.pid").length === 1 && pids("outside.pid").length === 1, { what: "the commands" });
 
@@ -218,12 +264,19 @@ describe.runIf(SCOPES)("commands in systemd scopes", { timeout: 60_000 }, () => 
 
       systemctl("stop", unit);
       await waitFor(() => !alive(pid("left.pid")), { what: "what the command left to stop with the service" });
-    } finally {
-      try {
-        execFileSync("systemctl", ["--user", "stop", unit], { stdio: "ignore", timeout: 60_000 });
-      } catch {
-      }
-    }
+    });
+  });
+
+  it("as a systemd service: a stop on purpose ends what commands left running also while a login refresh is stuck", async () => {
+    model = await startFakeModel(script);
+    gateway = new TestGateway({ model });
+    const login = gateway.refreshLoginAtStart("stuck");
+    await asService(async ({ unit, systemctl }) => {
+      await waitFor(() => login.started() && pids("left.pid").length === 1, { what: "the refresh and the command" });
+      systemctl("stop", unit);
+      await waitFor(() => !alive(pid("left.pid")), { what: "what the command left to stop with the service" });
+      expect(existsSync(join(gateway.home, "gateway.pid"))).toBe(false);
+    });
   });
 });
 

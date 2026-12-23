@@ -118,7 +118,7 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 | **记得什么** | 也许记得这个 thread | 横跨所有渠道的一份长期记忆，存在磁盘上 |
 | **怎么干活** | 调用别人接好的工具 | 在自己的电脑上自己写代码、自己跑 |
 | **之后** | 没有之后 | 给自己设提醒，到时候回来 |
-| **崩溃之后** | 从头来，或者发两遍 | 从停下的地方接着做。在 Slack 上绝不会把同一条消息发两次。如果正好在发送的那一刻崩溃：在 Telegram、Teams、微信和 WhatsApp 上可能会重发；在 Discord 上，bot 过了几分钟以上才恢复时可能会重发；在飞书和 Lark 上，过了一小时以上才可能重发；在邮件上，邮件服务器不在“已发送”里留副本时可能会重发（[原因](docs/status.md)，英文） |
+| **崩溃之后** | 从头来，或者发两遍 | 从停下的地方接着做。bot 的消息绝不会发两次。聊天软件说不清消息有没有发出去时，由 bot 决定要不要再说一次（[原因](docs/status.md)，英文） |
 
 ## 它能做什么
 
@@ -186,7 +186,7 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 
 ### 🛟 持久化设计
 
-基于 [pi-durable](https://github.com/earendil-works/pi)，每一步都记进 journal。任务做到一半把进程杀掉，重启后它接着做。每个收到的事件都先写到磁盘，再确认收到。每条发出的消息都带一个 send ID；崩溃后，在平台允许的地方（Slack；Discord、飞书和 Lark 在一段时间内；邮件在服务器把副本留在“已发送”里时；见 [Status](docs/status.md)，英文），bot 会先查这条消息是不是已经发出去了，再决定要不要发。发到同一个地方的消息，按 bot 发出的顺序送达，前一条发好了或发送失败了才发下一条，所以分成几条的回复读起来顺序是对的；发到其他地方的消息不用等。直接发给一个人、而不是发到一个地方的消息，单独排队：在 Telegram 上，发给一个人的消息（`telegram:@123`）和发到他私聊的消息（`telegram:#123`）到达的先后不一定。
+基于 [pi-durable](https://github.com/earendil-works/pi)，每一步都记进 journal。任务做到一半把进程杀掉，重启后它接着做。每个收到的事件都先写到磁盘，再确认收到。bot 发的每条消息都带一个 send ID，最多发出一次：崩溃后不知道消息有没有发出去时，平台允许查的（Slack、邮件），Pots 先查；查不到结果的，由 bot 决定（见 [Status](docs/status.md)，英文）。发到同一个地方的消息，按 bot 发出的顺序送达，前一条发好了或发送失败了才发下一条，所以分成几条的回复读起来顺序是对的；发到其他地方的消息不用等。直接发给一个人、而不是发到一个地方的消息，单独排队：在 Telegram 上，发给一个人的消息（`telegram:@123`）和发到他私聊的消息（`telegram:#123`）到达的先后不一定。
 
 ### 模型没回应的时候
 
@@ -227,7 +227,7 @@ curl -fsSL https://pots.sh/install.sh | sh
 irm https://pots.sh/install.ps1 | iex
 ```
 
-没有 Node.js 24 或更新版本时，脚本会装一个 Node.js 24，只给 Pots 用，你自己的 Node.js 不受影响；在 Windows 上，它还会装 Git for Windows。然后它启动 `pots init`，在浏览器里打开设置页；在服务器上，它给出一个带二维码的链接，用手机打开。想先看看脚本：[install.sh](scripts/install.sh)、[install.ps1](scripts/install.ps1)。以后要更新 Pots，再运行一次这行命令就行。
+没有 Node.js 24 或更新版本时，脚本会装一个 Node.js 24，只给 Pots 用，你自己的 Node.js 不受影响；在 Windows 上，它还会装 Git for Windows。然后它启动 `pots init`，在浏览器里打开设置页；在服务器上，它给出一个带二维码的链接，用手机打开。想先看看脚本：[install.sh](scripts/install.sh)、[install.ps1](scripts/install.ps1)。以后要更新 Pots，运行 `pots update`。
 
 有问题、卡住了？来 [Discord](https://discord.gg/xuEDHaRts3) 问，里面也有一个 Pots bot 在答。
 
@@ -252,13 +252,14 @@ irm https://pots.sh/install.ps1 | iex
 | `pots chat` | 在这个终端里跟 bot 聊；`--browser` 在这台电脑的浏览器里打开同一个聊天，`--link` 给出带二维码的链接，在别的设备上打开 |
 | `pots status` | 网关、服务和每个 bot 的状态，以及可用的更新 |
 | `pots service install \| uninstall \| restart \| logs` | 把网关作为后台服务：macOS 上用 launchd，Linux 上用 systemd（服务器上加 `--system`），Windows 上用任务计划程序。`install` 和 `restart` 会等新的网关跑起来，再报告它的版本和正在运行哪些 bot |
+| `pots update [<version>]` | 把 Pots 更新到 npm 上的最新版，或你指定的版本，并重启它的服务 |
 | `pots start` | 改为在这个终端里运行网关 |
 | `pots bot new \| list` | 新建 bot、列出 bot |
 | `pots trace` | bot 做了什么：最近几次唤醒，或者某一次唤醒从事件到运行的全过程、它启动的子 agent 的运行、它发出的消息，以及每次模型请求有多少由服务商的 prompt cache 提供 |
 | `pots admin <command>` | Windows：以管理员身份运行命令，不弹 Windows 的提示；`--check` 看能不能用，`--setup` 向 Windows 申请一次 |
 | `pots children [--stop <id> \| --stop-all]` | bot 为较长的活启动的子 agent：每个的 thinking 等级、bot 给它选的模型、正在干活的那些在做什么；也可以停掉它们 |
 
-升级：再运行一次安装命令。如果你是用 npm 装的，运行 `npm install -g pi-durable-bot@latest`，再运行 `pots service restart`。
+升级：运行 `pots update`。如果 `pots` 跑不起来，或者版本太旧、还没有这个命令，就再运行一次安装命令。
 
 Pots 每天向 npm 查一次最新版本，请求里只有包名。查到新版后，`pots status` 会显示。你私聊的第一个 bot 觉得新版对你有用，才会在聊天时顺带提一句。你同意后，它会升级 Pots，重启这台电脑上的所有 bot。你说「先不升」或没回，即使又出了新版，它也不再问。只有你升级之后，才会有下一次提醒，两次至少隔一周。
 
@@ -281,6 +282,16 @@ bot 的子 agent 负责它较长的活，默认用 bot 自己的模型，除非 
 bot 通过 pi 自带的 MCP 支持使用 [MCP](https://modelcontextprotocol.io) 服务器。它们写在 pi 的文件里：`~/.pi/agent/mcp.json` 对本机所有 bot 和 [pi](https://github.com/earendil-works/pi) 命令行生效，bot 的 `workspace/` 里的 `.pi/mcp.json` 只对这个 bot 生效。
 
 详见 [docs/computer.md](docs/computer.md#mcp-servers)（英文）：`pots mcp` 命令和登录。
+
+<a id="community-projects"></a>
+
+## 大家用 Pots 做的东西
+
+这些是别人做的，不属于 Pots。它们能读到 bot 的聊天、用到你的 SSH 密钥，请只运行你信得过的。
+
+- [Herbotz](https://github.com/hertz-hwang/herbotz)，作者 hertz-hwang：原生 Mac app，管理这台 Mac 和 SSH 服务器上的 bot。可以跟 bot 聊天，看它们在其他聊天软件里的对话，改它们的设置和记忆。
+
+你也给 Pots 做了东西？来[我们的 Discord](https://discord.gg/xuEDHaRts3) 给大家看看。
 
 <a id="how-it-decides-to-act"></a>
 

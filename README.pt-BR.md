@@ -114,7 +114,7 @@ A maioria dos bots de IA é um terminal dentro de uma janela de chat. Você dá 
 | **O que lembra** | Talvez esta thread | Uma única memória de longo prazo, compartilhada entre todos os canais e salva no disco |
 | **Como trabalha** | Usa as ferramentas que alguém conectou | Escreve e executa o próprio código no próprio computador |
 | **O que faz depois** | Nada | Agenda os próprios lembretes e volta na hora marcada |
-| **Depois de uma falha** | Recomeça ou envia duas vezes | Retoma de onde parou. No Slack, nunca envia a mesma mensagem duas vezes. Se a falha acontecer no instante do envio, pode duplicá-lo no Telegram, Teams, WeChat e WhatsApp; no Discord, se voltar mais de alguns minutos depois; no Feishu e no Lark, se voltar mais de uma hora depois; e no e-mail, com um servidor que não guarda cópia em Enviados ([veja por quê](docs/status.md)) |
+| **Depois de uma falha** | Recomeça ou envia duas vezes | Retoma de onde parou. A mensagem de um bot nunca sai duas vezes. Quando o aplicativo não consegue dizer se ela saiu, o bot decide se a envia de novo ([veja por quê](docs/status.md)) |
 
 ## O que ele faz
 
@@ -182,7 +182,7 @@ Mais em [docs/memory.md](docs/memory.md): o conteúdo de cada arquivo de memóri
 
 ### 🛟 Feito para retomar de onde parou
 
-Construído sobre o [pi-durable](https://github.com/earendil-works/pi), ele registra cada etapa num diário de execução. Encerre o processo no meio de uma tarefa e ele continua depois de reiniciar. Todo evento de entrada é gravado no disco antes que o recebimento seja confirmado. Toda mensagem que sai leva um identificador de envio. Depois de uma falha, o bot confere se a mensagem já saiu antes de reenviá-la, nas plataformas que permitem isso (Slack; Discord, Feishu e Lark por um tempo; e-mail, quando o servidor guarda uma cópia em Enviados; veja o [Status](docs/status.md)). As mensagens para um mesmo local saem na ordem em que o bot as enviou, uma após a anterior ser publicada ou falhar. Assim, dá para ler uma resposta dividida em várias mensagens na ordem certa, sem atrasar o envio a outros lugares. Uma mensagem enviada a uma pessoa, e não a um local, tem uma fila própria: no Telegram, uma mensagem para uma pessoa (`telegram:@123`) e outra para o chat dela (`telegram:#123`) podem chegar em qualquer ordem.
+Construído sobre o [pi-durable](https://github.com/earendil-works/pi), ele registra cada etapa num diário de execução. Encerre o processo no meio de uma tarefa e ele continua depois de reiniciar. Todo evento de entrada é gravado no disco antes que o recebimento seja confirmado. Toda mensagem do bot leva um identificador de envio e sai no máximo uma vez: quando uma falha não deixa saber se ela saiu, o Pots a procura onde a plataforma permite (Slack, e-mail); nas outras, o bot decide (veja o [Status](docs/status.md)). As mensagens para um mesmo local saem na ordem em que o bot as enviou, uma após a anterior ser publicada ou falhar. Assim, dá para ler uma resposta dividida em várias mensagens na ordem certa, sem atrasar o envio a outros lugares. Uma mensagem enviada a uma pessoa, e não a um local, tem uma fila própria: no Telegram, uma mensagem para uma pessoa (`telegram:@123`) e outra para o chat dela (`telegram:#123`) podem chegar em qualquer ordem.
 
 ### Quando o modelo não consegue responder
 
@@ -223,7 +223,7 @@ No Windows, no PowerShell:
 irm https://pots.sh/install.ps1 | iex
 ```
 
-Se você não tem o Node.js 24 ou mais recente, o script instala o Node.js 24 só para o Pots (o seu Node.js continua como está). No Windows, ele também instala o Git for Windows. Depois, ele inicia o `pots init`, que abre a página de configuração no seu navegador; num servidor, ele mostra um link com QR code para o seu celular. Se quiser, leia os scripts antes: [install.sh](scripts/install.sh), [install.ps1](scripts/install.ps1). Para atualizar o Pots depois, rode a mesma linha de novo.
+Se você não tem o Node.js 24 ou mais recente, o script instala o Node.js 24 só para o Pots (o seu Node.js continua como está). No Windows, ele também instala o Git for Windows. Depois, ele inicia o `pots init`, que abre a página de configuração no seu navegador; num servidor, ele mostra um link com QR code para o seu celular. Se quiser, leia os scripts antes: [install.sh](scripts/install.sh), [install.ps1](scripts/install.ps1). Para atualizar o Pots depois, rode `pots update`.
 
 Dúvidas ou travou? Pergunte no [nosso Discord](https://discord.gg/xuEDHaRts3). Um bot Pots também responde lá.
 
@@ -248,13 +248,14 @@ Para adicionar outro bot, peça a um bot que você já tem para criar um ou rode
 | `pots chat` | Conversa com um bot neste terminal; `--browser` abre a mesma conversa no navegador deste computador, `--link` mostra um link com QR code para outro dispositivo |
 | `pots status` | Mostra o estado do gateway, do serviço e de cada bot, e se há uma atualização disponível |
 | `pots service install \| uninstall \| restart \| logs` | Gerencia o gateway como serviço em segundo plano: launchd no macOS, systemd no Linux (`--system` para servidor) e Agendador de Tarefas no Windows. `install` e `restart` esperam o novo gateway iniciar e mostram a versão e os bots em execução |
+| `pots update [<version>]` | Atualiza o Pots para a versão mais recente no npm, ou para a que você indicar, e reinicia o serviço |
 | `pots start` | Executa o gateway neste terminal em vez de usar o serviço |
 | `pots bot new \| list` | Cria e lista bots |
 | `pots trace` | Mostra o que um bot fez: os últimos acionamentos ou um acionamento específico, desde os eventos que o dispararam até a execução, os agentes filhos que ele iniciou e as mensagens que enviou. Mostra também que parte de cada requisição ao modelo foi atendida pelo cache de prompts do provedor |
 | `pots admin <command>` | No Windows, roda um comando como administrador sem abrir o aviso do sistema; `--check` indica se funciona e `--setup` pede a permissão ao Windows uma vez |
 | `pots children [--stop <id> \| --stop-all]` | Lista os agentes filhos criados para tarefas demoradas, com o nível de raciocínio, o modelo escolhido pelo bot e o que cada agente ativo está fazendo; também permite interrompê-los |
 
-Para atualizar, rode a linha de instalação de novo. Se você instalou com o npm, rode `npm install -g pi-durable-bot@latest` e depois `pots service restart`.
+Para atualizar, rode `pots update`. Se o `pots` não rodar, ou for antigo demais para ter esse comando, rode a linha de instalação de novo.
 
 Uma vez por dia, o Pots consulta o npm. O pedido leva só o nome do pacote. Se o Pots encontrar uma atualização, ela aparece em `pots status`. O primeiro bot com quem você conversar em particular pode mencionar a novidade se ela for útil para você. Com a sua aprovação, ele atualiza o Pots e reinicia todos os bots neste computador. Se você disser "agora não" ou não responder, ele não insiste, mesmo que saiam outras versões. O Pots só volta a sugerir uma atualização depois que você atualizar e passar pelo menos uma semana desde a última sugestão.
 
@@ -275,6 +276,16 @@ Mais em [docs/models.md](docs/models.md): os campos de `bot.json` e os avaliador
 O bot usa servidores [MCP](https://modelcontextprotocol.io) por meio do suporte nativo do pi. A configuração fica nos arquivos do pi: `~/.pi/agent/mcp.json` vale para todos os bots do computador e para a linha de comando do [pi](https://github.com/earendil-works/pi); `.pi/mcp.json` dentro do `workspace/` de um bot vale só para aquele bot.
 
 Mais em [docs/computer.md](docs/computer.md#mcp-servers): os comandos `pots mcp` e como fazer login.
+
+<a id="community-projects"></a>
+
+## Projetos da comunidade
+
+Feitos por outras pessoas; não fazem parte do Pots. Eles podem ler as conversas dos seus bots e usar suas chaves SSH, então rode só aquilo em que você confia.
+
+- [Herbotz](https://github.com/hertz-hwang/herbotz), de hertz-hwang: um app nativo de Mac para os bots do seu Mac e dos seus servidores SSH. Converse com eles, leia as conversas deles em outros apps e edite as configurações e a memória.
+
+Fez algo para o Pots? Mostre no [nosso Discord](https://discord.gg/xuEDHaRts3).
 
 <a id="how-it-decides-to-act"></a>
 

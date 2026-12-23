@@ -6,8 +6,8 @@ import type { CommandRecord, RunningCommand } from "../agent/background.ts";
 import { age, type ChildFailure, type ChildInfo, describeChild } from "../agent/children.ts";
 import type { MemoryFolders, MemoryNote, MemoryProgress } from "../agent/memory.ts";
 import type { LeftScope } from "../agent/scopes.ts";
-import type { PersonInfo } from "../core/channel.ts";
-import { isNewer, type ReleaseNote } from "../core/release.ts";
+import { MAY_HAVE_BEEN_SENT, type PersonInfo } from "../core/channel.ts";
+import { isNewer } from "../core/release.ts";
 import { formatClock, formatTime } from "../core/time.ts";
 import { changelogAt } from "../core/version.ts";
 import type { MessageShown, PlaceWake, WakeEvent, WakeFile } from "../core/wake.ts";
@@ -105,7 +105,7 @@ ${facts.scopes ? `${scopesLine(facts.scopes)}\n` : ""}- MCP servers are pi's, se
 }
 
 function scopesLine({ slice, prefix }: { slice: string; prefix: string }): string {
-  return `- Each command you run with bash or screen, and each command of your routines, runs in a systemd scope of its own, ${prefix}-<process ID>-<id>.scope, in ${slice}. When memory runs out, what the system stops is the command that uses the most, not Pots. What a command leaves running when it returns, such as a browser, a server or a nohup job, stays in its scope and runs on, also when Pots restarts; a command that Pots still waits on when it stops is stopped, with what it started. When Pots' service is stopped on purpose (systemctl stop, pots service uninstall), everything in ${slice} stops. systemctl --user list-units '${prefix}-*' lists your scopes, systemctl --user status <scope> shows what runs in one, and systemctl --user stop <scope> stops it. After Pots starts again, your next wake lists the scopes your commands left running.`;
+  return `- Each command you run with bash or screen, and each command of your routines, runs in a systemd scope of its own, ${prefix}-<process ID>-<id>.scope, in ${slice}. When memory runs out, the system usually stops the command that uses the most, not Pots. What a command leaves running when it returns, such as a browser, a server or a nohup job, stays in its scope and runs on, also when Pots restarts; a command that Pots still waits on when it stops is stopped, with what it started. When Pots' service is stopped on purpose (systemctl stop, pots service uninstall), everything in ${slice} stops. systemctl --user list-units '${prefix}-*' lists your scopes, systemctl --user status <scope> shows what runs in one, and systemctl --user stop <scope> stops it. After Pots starts again, your next wake lists the scopes your commands left running.`;
 }
 
 export interface ModelNotes {
@@ -145,18 +145,12 @@ export function renderLeftScopes(scopes: readonly LeftScope[], now: number): str
   ].join("\n");
 }
 
-export function renderReleaseNote(note: ReleaseNote): string {
-  return [
-    `Pots has a private note for you about this computer. If this DM is with the person who runs Pots here, read ${note.file}.`,
-    `Otherwise quietly leave the note for their next DM by writing just "${note.key}" to ${note.pass}.`,
-  ].join("\n");
-}
-
 export function renderReleaseNotice(latest: string, running: string, bots: readonly string[]): string {
   const notes = changelogAt(latest);
   return [
     `Pots ${latest} is available. This computer runs ${running}.${notes ? ` What changed: ${notes}` : ""}`,
     "Only you got this note. If this update matters to the person who runs Pots here, offer it once in passing in your conversation. Say what it helps with. Leave it there unless they ask.",
+    "If you're talking with someone else now, don't mention it yet; wait until you next talk with the person who runs Pots here.",
     `Bots running here: ${bots.join(", ")}. If Pots fails to restart, none can answer until someone fixes it on this computer.`,
   ].join(" ");
 }
@@ -192,7 +186,8 @@ ${LOG_SCHEMA}
 - bot_timers(id, due_at, note, state, set_by, source, request_id, run_id, child, created_at, fired_at): timed wakes. set_by: agent (set with pots wake, by you, a child, a script or a person), routine (a routine's note, with its run run_id, or its failed run run_id); fallback in older rows, a check-in that Pots no longer has. source: pots wake --from, or the routine's name. request_id: pots wake --id. child: the child whose commands set it.
 - bot_routines(name, every_ms, cron, note, run, child, model, thinking, timeout_ms, created_at, next_at, failing): your routines. failing = 1: a failed run woke you, and the next failures do not until a run succeeds.
 - bot_routine_runs(id, routine, started_at, ended_at, result, exit_code, output, due_at, due_times): the runs of the last 7 days. result: running, exit (with exit_code), timeout, error (the command or the child could not start), stopped (the gateway stopped it), woke (a --note routine woke you), child (a --child routine started the child whose ID is the output) or skipped (the last run still ran; output: its child, if it worked again). output: the last lines of the command's output. due_at: the time the run is for, the first one when several passed; due_times: how many of its times passed until the run, more than 1 when it made up missed ones.
-- Tables that start with pi_ are your conversation storage (pi-durable).`;
+- pi_entries(id, conversation_id, record): every entry since the bot started, also what compaction or a page turn took out of the context, of its main conversation (conversation_id 1) and of each child's (pi_conversations rows with owner_conversation_id 1). record is JSON: $.kind is what the entry is, such as bot.wake (a wake), pi.assistant (the model's words and tool calls), pi.tool-result (a tool's result as the model saw it) or pi.reset (a page turn); $.model holds its messages, each with a timestamp (ms).
+- The other tables that start with pi_ are the rest of your conversation storage (pi-durable).`;
 }
 
 export function folderSection(facts: PromptFacts, child = false): string {
@@ -219,7 +214,7 @@ export function contextSection(facts: PromptFacts): string {
   return `# Context and turning the page
 - You have one long-lived conversation. Events from all channels go into it.
 - Each wake tells you how many tokens the context uses, how large the window is, and at what point pi compacts it automatically. You can also check at any time with pots context.
-- Automatic compaction turns the old conversation into a summary written by pi, and details are lost. You decide when to turn the page. To turn the page: first write what you will need into ${facts.paths.notes}, and what must outlast this page into memory or AGENTS.md; then run pots turn-page --note "<a message to yourself in the new context>". The first message of the new context is that message and the full notes. After you turn the page you cannot see the old conversation; the message log stays.
+- Automatic compaction replaces the old conversation in your context with a summary written by pi, and details leave the context; pi_entries keeps them. You decide when to turn the page. To turn the page: first write what you will need into ${facts.paths.notes}, and what must outlast this page into memory or AGENTS.md; then run pots turn-page --note "<a message to yourself in the new context>". The first message of the new context is that message and the full notes. After you turn the page the old conversation is out of your context; pi_entries keeps it, and the message log stays.
 - A good time to turn the page is around 400k tokens, or sooner when the window is smaller. Anthropic's Claude Code now compacts its 1M-token models near 400k, and OpenAI's Codex compacts at 90% of a 272k or 500k window. Every request sends the whole context: most of it is read from the provider's prompt cache, which is cheap per token but adds up as the context grows, and once the cache expires after a pause (an hour for your conversation on Claude), the next request writes all of it again, at about 40 times the read price on Claude. Models also attend less well to a very long context.
 - Turning the page takes effect when the current round of tool calls ends, and your current run ends with it: the messages of this run that you have not answered are not given to you again. A wake you set with pots wake before you turn the page comes in the new page.
 
@@ -714,7 +709,7 @@ export function renderModelBack(failing: Failing, posted: readonly PostedLine[],
   if (posted.length === 0) lines.push("Pots posted nothing for you.");
   for (const line of posted) {
     const place = line.name ? `${line.name} (${line.place})` : line.place;
-    lines.push(`Pots posted for you in ${place} at ${formatTime(line.at)}: "${line.text}"${line.state === "sent" ? "" : " (not delivered: the chat app did not take it)"}`);
+    lines.push(`Pots posted for you in ${place} at ${formatTime(line.at)}: "${line.text}"${line.state === "sent" ? "" : line.state === "unsent" ? " (not delivered: the chat app did not take it)" : `; ${MAY_HAVE_BEEN_SENT}`}`);
   }
   lines.push(renderContext(status));
   return lines.join("\n");
