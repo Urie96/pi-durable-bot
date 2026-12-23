@@ -114,7 +114,8 @@ interface CommentEvent {
     file_type?: string;
     notice_type?: string;
     from_open_id?: string;
-    from_user_id?: string;
+    /** Feishu sends the commenter here as an object, not as the flat `from_open_id` the notice also documents: https://open.feishu.cn/document/server-docs/docs/drive-v1/event/comment-notice */
+    from_user_id?: { open_id?: string; union_id?: string; user_id?: string | null };
     to_open_id?: string;
     to_user_id?: string;
   };
@@ -129,7 +130,8 @@ function commentFileOf(comment: CommentEvent): { fileType: string; fileToken: st
 }
 
 function commentWhoOf(comment: CommentEvent): string | undefined {
-  return comment.from_open_id ?? comment.notice_meta?.from_open_id;
+  // The notice carries the commenter twice: flat fields on some events, and `notice_meta.from_user_id.open_id` on the ones Feishu actually sends today — read that one first or every comment wake names nobody: https://open.feishu.cn/document/server-docs/docs/drive-v1/event/comment-notice
+  return comment.notice_meta?.from_user_id?.open_id ?? comment.from_open_id ?? comment.notice_meta?.from_open_id;
 }
 
 interface Message {
