@@ -531,6 +531,22 @@ describe("Feishu channel: document comments", () => {
     expect(h).toMatchObject({ kind: "message", place: { address: DOC_PLACE, name: "小荷周报" }, text: "现在能看到了吗", mentionsMe: true, person: { address: `feishu:@${ALICE}` } });
   });
 
+  it("names the commenter Feishu sends as notice_meta.from_user_id.open_id", async () => {
+    const { fake, channel, push } = await connect();
+    document(fake, { reply_list: { replies: [{ reply_id: FIRST, user_id: ALICE, create_time: TIME, content: { elements: [typed("这个数据对吗")] } }] } });
+    const { stored } = await push([
+      pushed("drive.notice.comment_add_v1", {
+        comment_id: COMMENT,
+        reply_id: FIRST,
+        is_mentioned: true,
+        visibility: "partial",
+        notice_meta: { file_token: DOC, file_type: "docx", from_user_id: { open_id: ALICE, union_id: "on_alice", user_id: null } },
+      }),
+    ]);
+    const [h] = await channel.translate(stored[0]!.raw);
+    expect(h).toMatchObject({ kind: "message", person: { address: `feishu:@${ALICE}` } });
+  });
+
   const typed = (value: string) => ({ type: "text_run", text_run: { text: value } });
 
   const notice = (fields: Record<string, unknown> = {}) =>
