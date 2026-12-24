@@ -1,5 +1,5 @@
 import type { TelemetryCarrier, TelemetrySpan } from "@earendil-works/pi-telemetry";
-import type { Address, PersonInfo, PlaceInfo } from "./channel.ts";
+import type { Address, PersonInfo, PlaceInfo, Scene } from "./channel.ts";
 import type { JudgeAnswer } from "./judge.ts";
 
 export interface WakeFile {
@@ -44,8 +44,19 @@ export interface WakeEvent {
   readonly edited?: boolean;
   readonly deleted?: boolean;
   readonly threadStart?: MessageShown;
+  readonly earlier?: readonly (MessageShown & { readonly at: number })[];
+  readonly quote?: string;
   readonly replyTo?: { readonly message: Address } & Partial<MessageShown>;
   readonly files?: readonly WakeFile[];
+}
+
+export interface Happened {
+  readonly kind: string;
+  readonly at: number;
+  readonly person?: PersonInfo;
+  readonly fromMe: boolean;
+  readonly text?: string;
+  readonly changed?: true;
 }
 
 export type PlaceWakeReason = "mention" | "dm" | "relevant" | "heard" | "interaction" | "steer";
@@ -56,7 +67,9 @@ export interface PlaceWake {
   readonly place: PlaceInfo;
   readonly events: readonly WakeEvent[];
   readonly receipts?: readonly OwnMessage[];
-  readonly judged?: JudgeAnswer | { readonly error: string };
+  readonly judged?: (JudgeAnswer & { readonly by?: "own model"; readonly judgeError?: string }) | { readonly error: string };
+  readonly scene?: Scene;
+  readonly since?: { readonly count: number; readonly newest: readonly Happened[] };
 }
 
 export interface Delivered {
