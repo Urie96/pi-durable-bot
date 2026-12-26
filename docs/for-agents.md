@@ -88,7 +88,7 @@ Tell your person:
 | `pots trace` | What a bot did: its last wakes, or one wake from its events to the messages it sent |
 | `pots routine list` | The work a bot repeats on a schedule, with each routine's next time and last run |
 | `pots bot new` / `pots bot list` | More bots on the same computer ([below](#add-another-bot)) |
-| `pots update [<version>]`; the install line again when `pots` does not run or is too old to have this command | Upgrade to the newest version on npm, or the one you name, and restart the service |
+| `pots update [<version>]`; the install line again when `pots` does not run or is too old to have this command | Upgrade to the newest version on npm, or the one you name, and restart the service. The new version is built beside the old one, in `.pots-update-<process ID>/` of the same npm folder, and takes its place once it is whole |
 | `pots service uninstall`, then `npm uninstall -g pi-durable-bot` when Pots is in your own npm (whichever way it got there) | Remove it. Pots in `~/.pots/node`, put there by the install line, goes with `~/.pots/`; the bots stay there until that folder is deleted. So does the screen lease file, `/tmp/pots-screens-<uid>.sqlite` (on Windows, `pots-screens.sqlite` in the temporary folder) |
 
 ## Add another bot
@@ -110,6 +110,6 @@ A real example: on 2026-11-14, Probe, the bot that develops Pots, made Bloom, a 
 
 - `pots status` shows whether the gateway runs and each bot's state, and for a disconnected channel since when and why; Pots connects it again by itself. When the bot cannot use its model, Pots says so where people wait on it: "I am stuck: …" while the run tries again for a short while, and, when a run stops, a line that says why and what a person can do, such as "I stopped: my model's usage limit is reached…" or "I cannot work: my model's provider refused my login". `pots status` shows the last failed run's error, while the bot tries again since when and the next try, and for a model Pots stopped asking, why and when it checks the model next; an open `pots chat` prints a run's failure when it comes. See [When the model cannot answer](when-the-model-cannot-answer.md).
 - `pots children` lists the children a bot started for longer work in the background, also those its children started, and `pots children --stop <id>` or `--stop-all` stops them, with what they started; a stopped child does nothing more.
-- If a bot's `bot.json` has an error, the reason is in `bot.json.error` next to it, and the old definition stays in use.
+- If a bot's `bot.json` has an error, the reason is in `bot.json.error` next to it, and the old definition stays in use. At a start of Pots there is no old definition: the bot does not start until the file is right. When only one channel cannot be made as its entry says, such as for a wrong `wakeFrom`, the bot runs with the others, and `pots status` says why.
 - `pots service logs` and `pots trace` show what happened.
 - Report bugs at https://github.com/Crokily/pi-durable-bot/issues.

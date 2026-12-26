@@ -27,6 +27,7 @@ export interface BotOptions {
   readonly promptCacheSeconds?: number;
   readonly longPromptCache?: boolean;
   readonly priced?: boolean;
+  readonly maxTokens?: number;
   readonly env?: Record<string, string | undefined>;
   readonly look?: boolean;
 }
@@ -99,6 +100,7 @@ export class TestGateway {
           models: ["coworker", ...(options.moreModels ? ["helper", "other"] : [])].map((id) => ({
             id,
             contextWindow: 128_000,
+            ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
             input: ["text", "image"],
             ...cache,
             ...(id === "helper" ? { reasoning: true, compat: { supportsReasoningEffort: true } } : {}),
@@ -212,13 +214,13 @@ export default (pi) => pi.registerProvider({
   async dispose(): Promise<void> {
     if (process.platform === "win32" && this.#process?.pid !== undefined) {
       try {
-        execFileSync("taskkill", ["/F", "/T", "/PID", String(this.#process.pid)], { stdio: "ignore", timeout: 10_000 });
+        execFileSync("taskkill", ["/F", "/T", "/PID", String(this.#process.pid)], { stdio: "ignore", timeout: WAIT_MS });
       } catch {}
     }
     await this.kill();
     if (process.platform === "linux") {
       try {
-        execFileSync("systemctl", ["--user", "stop", this.slice], { stdio: "ignore", timeout: 10_000 });
+        execFileSync("systemctl", ["--user", "stop", this.slice], { stdio: "ignore", timeout: WAIT_MS });
       } catch {}
     }
     rmSync(this.home, { recursive: true, force: true });
@@ -318,7 +320,7 @@ export default (pi) => pi.registerProvider({
   }
 
   query<T>(sql: string, ...params: (string | number)[]): T[] {
-    const db = new DatabaseSync(join(this.botDir, "bot.sqlite"), { readOnly: true, timeout: 5_000 });
+    const db = new DatabaseSync(join(this.botDir, "bot.sqlite"), { readOnly: true, timeout: WAIT_MS });
     try {
       return db.prepare(sql).all(...params) as T[];
     } finally {

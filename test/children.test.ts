@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { agentRequests, type FakeModel, type FakeReply, type FakeRequest, isChild, isPing, startFakeModel, wakeLine, wakes } from "./support/fake-model.ts";
 import { ME, pause, TestGateway, waitFor } from "./support/gateway.ts";
+import { WAIT_MS } from "./support/limits.ts";
 
 let model: FakeModel;
 let gateway: TestGateway;
@@ -16,7 +17,7 @@ afterEach(async () => {
 
 function script(request: FakeRequest): FakeReply {
   const last = request.messages.at(-1);
-  if (request.model === "helper" && helperSpent) return { fail: { status: 429, message: "you (alice) have reached your weekly usage limit, upgrade for higher limits" } };
+  if (request.model === "helper" && helperSpent) return { fail: { status: 429, message: "you (alice) have reached your weekly usage limit, upgrade for higher limits", ...(helperResets ? { headers: { "retry-after": helperResets } } : {}) } };
   if (request.model === "helper" && helperDown) return { fail: { status: 503, message: "The service is temporarily unavailable" } };
   if (request.model === "coworker" && !isChild(request) && !isPing(request) && mainFails > 0) {
     mainFails--;
@@ -85,6 +86,7 @@ function script(request: FakeRequest): FakeReply {
 
 let flaky = 0;
 let helperSpent = false;
+let helperResets: string | undefined;
 let helperDown = false;
 let mainFails = 0;
 
@@ -93,6 +95,7 @@ const HANG = "sleep 6131 & echo $! > hang.pid; echo probing 5901; wait";
 async function setUp(options: { moreModels?: boolean; definition?: Record<string, unknown>; promptCacheSeconds?: number; timeScale?: number } = {}): Promise<void> {
   flaky = 0;
   helperSpent = false;
+  helperResets = undefined;
   helperDown = false;
   mainFails = 0;
   model = await startFakeModel(script);
@@ -283,7 +286,7 @@ describe("children", { timeout: 90_000 }, () => {
     await waitFor(() => wake()[0]?.status === "unanswered", { what: "the withdrawn wake" });
     expect(wake()).toEqual([{ status: "unanswered", reason: "aborted" }]);
     writeFileSync(join(gateway.botDir, "workspace", "go-main"), "");
-    await waitFor(() => mainRequests().some((request) => request.messages.at(-1)?.role === "tool" && request.messages.at(-3)!.content.includes("please hold")), { what: "the end of the main agent's command", timeout: 20_000 });
+    await waitFor(() => mainRequests().some((request) => request.messages.at(-1)?.role === "tool" && request.messages.at(-3)!.content.includes("please hold")), { what: "the end of the main agent's command" });
     await pause(1_000);
     expect(mainRequests().some((request) => request.messages.some((message) => message.content.startsWith("[wake] your child")))).toBe(false);
     expect(reports()).toHaveLength(0);
@@ -417,12 +420,36 @@ describe("children", { timeout: 90_000 }, () => {
     expect(model.requests.filter(isChild)).toHaveLength(1);
 
     helperSpent = false;
-    await waitFor(() => wakes(model).some((wake) => wake.startsWith("[wake] fake/helper answers again")), { what: "the wake", timeout: 20_000 });
+    await waitFor(() => wakes(model).some((wake) => wake.startsWith("[wake] fake/helper answers again")), { what: "the wake" });
     const wake = wakes(model).find((each) => each.startsWith("[wake] fake/helper answers again"))!;
     expect(wake).toMatch(/\nYour children that stopped for fake\/helper, and wait for a message:\n- c1 "research", for test:#general, stopped at .+ \(model_error: Pots stopped asking fake\/helper: its usage limit is reached\)\n/);
     expect(gateway.pots("status")).not.toMatch(/\nmodel /);
     await pause(1_000);
     expect(wakes(model).filter((each) => each.startsWith("[wake] fake/helper answers again"))).toHaveLength(1);
+    forgetFailures();
+  });
+
+  it("starts a child before the time its model's provider named once the model answers a ping, and does not start it while it does not", async () => {
+    await setUp({ moreModels: true, timeScale: 0.01 });
+    helperSpent = true;
+    helperResets = "86400";
+    const pings = () => model.requests.filter((request) => isPing(request) && request.model === "helper").length;
+    const refusals = () => agentRequests(model).filter((request) => /^Not started: Pots stopped asking fake\/helper: its usage limit is reached\. \(Pots: its provider says to wait until /.test(request.messages.at(-1)!.content)).length;
+    gateway.say("general", "alice", `@${ME} please research on fake/helper`);
+    await waitFor(() => reports().length === 1, { what: "the failure's report" });
+    await pause(1_000);
+    expect(pings()).toBe(0);
+    gateway.say("general", "alice", `@${ME} please research on fake/helper`);
+    await waitFor(() => refusals() === 1, { what: "the refusal" });
+    expect(pings()).toBe(1);
+
+    helperSpent = false;
+    await pause(1_000);
+    expect(pings()).toBe(1);
+    gateway.say("general", "alice", `@${ME} please research on fake/helper`);
+    await waitFor(() => ended("c2"), { what: "the second child's end" });
+    expect(pings()).toBe(2);
+    expect(reports()).toHaveLength(1);
     forgetFailures();
   });
 
@@ -524,7 +551,7 @@ describe("children", { timeout: 90_000 }, () => {
     await setUp({ promptCacheSeconds: 12 });
     gateway.say("general", "alice", `@${ME} please research slowly`);
     const warms = () => model.requests.filter((request) => isChild(request) && request.maxTokens === 1);
-    await waitFor(() => warms().length >= 2, { timeout: 20_000, what: "two warms of the child" });
+    await waitFor(() => warms().length > WAIT_MS / 12_000, { what: "more warms of the child than entries that expire in the wait" });
     const { maxTokens: _, at: _at, ...first } = model.requests.find((request) => isChild(request) && request.maxTokens !== 1)!;
     for (const { maxTokens: _cap, at: _when, ...warm } of warms()) expect(warm).toEqual(first);
     gateway.say("general", "alice", `@${ME} stop the research`);
