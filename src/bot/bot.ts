@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, statfs, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
-import type { PromptInput } from "@earendil-works/pi-durable";
+import type { JsonObject, PromptInput } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import { Agent, type Database, openDatabase, type Told } from "../agent/agent.ts";
@@ -41,7 +41,7 @@ import { renderForms } from "../gateway/forms.ts";
 import { Gateway, type TimersHandle } from "../gateway/gateway.ts";
 import { dmHandover, LINE_ID, LINE_IDS, type OutageNotice } from "../gateway/log.ts";
 import { ANSWER_KINDS } from "../gateway/waker.ts";
-import { Working } from "../gateway/working.ts";
+import { type ChildSign, Working, WORKING_CAP_MS } from "../gateway/working.ts";
 import { describeSchedule, describeWork, type RoutineInput, renderRoutines } from "../gateway/routines.ts";
 import { addWakeIn, type DueTimer, type Timer } from "../gateway/timers.ts";
 import type { PageHost } from "../pages/host.ts";
@@ -128,6 +128,7 @@ interface Typing {
   readonly at: Address;
   readonly eventAt: number;
   readonly wanted: number;
+  readonly child?: string;
   since?: number;
   shown?: boolean;
 }
@@ -149,6 +150,8 @@ export interface BotEnvironment {
 }
 
 const MACHINE = describeMachine();
+// SQLite lets its write-ahead log grow to about 4 MB before it writes it back: https://www.sqlite.org/wal.html#ckpt
+const ROOM_TO_WORK = 8 * 1024 * 1024;
 const NO_PROJECT_CONTEXT = "Project-specific instructions and guidelines: none found.";
 const NO_SKILLS = "Skills: none found.";
 const WORKING_MIN_RESPOND = 0.8;
@@ -172,6 +175,23 @@ function wakeFromSets(definition: BotDefinition): Map<string, ReadonlySet<Addres
 }
 
 const showsWork = ({ channels }: Gateway, place: Address) => channels.find((channel) => channel.owns(place))?.working?.whileWorking === true;
+
+function placeOf(gateway: Gateway, address: Address): Address {
+  try {
+    return gateway.adapterFor(address).placeOf(address) ?? address;
+  } catch {
+    return address;
+  }
+}
+
+function childSigns(gateway: Gateway, agent: Agent, typing: Iterable<Typing>): ChildSign[] {
+  const reportWaits = new Set<string>();
+  if (!agent.retry) for (const { child, shown, wanted } of typing) if (child !== undefined && !shown && Date.now() - wanted < WORKING_CAP_MS) reportWaits.add(child);
+  return agent.children.flatMap(({ id, place, at, since, stoppedAt }) => {
+    if (place === undefined || stoppedAt !== undefined || (since === undefined && !reportWaits.has(id)) || showsWork(gateway, place)) return [];
+    return [{ place: placeOf(gateway, place), at: at ?? place }];
+  });
+}
 
 function waitedOn(wake: PlaceWake): WakeEvent | undefined {
   const answers = (event: WakeEvent) => ANSWER_KINDS.has(event.kind);
@@ -271,6 +291,7 @@ export class Bot implements WakeTarget {
     this.#control = new ControlServer(init.paths.socket, this.#routes());
     this.#working = new Working({
       sign: (at) => this.#gateway.adapterFor(at).working,
+      children: () => childSigns(this.#gateway, this.#agent, this.#typing.values()),
       print: (message, data) => this.#print(message, data),
     });
     this.#typingRun = this.#agent.runInputs ?? [];
@@ -320,6 +341,7 @@ export class Bot implements WakeTarget {
     });
     this.#agent.onChildrenChange(() => {
       for (const place of this.#working.places) if (showsWork(this.#gateway, place)) this.#showNewest(place);
+      this.#working.childrenChanged();
     });
     this.#agent.onRetryChange((retry) => {
       if (retry) this.#tellStuck();
@@ -709,7 +731,7 @@ export class Bot implements WakeTarget {
     const before = this.#definition;
     for (const channel of next.channels) {
       const old = before.channels.find(({ id }) => id === channel.id);
-      if (old && this.#mustMake(channel, next.name)) await validateChannel(channel);
+      if (this.#mustMake(channel, next.name)) await validateChannel(channel);
       else if (!isDeepStrictEqual(old?.wakeFrom, channel.wakeFrom)) await validateWakeFrom(channel);
     }
     try {
@@ -810,16 +832,39 @@ export class Bot implements WakeTarget {
     return this.#definition.name;
   }
 
-  isWorkingOn(place: Address): boolean {
-    if (this.#workingChildren(place).length > 0) return true;
+  get definition(): BotDefinition {
+    return this.#definition;
+  }
+
+  get failure(): Error | undefined {
+    return this.#sql.storageError ?? this.#agent.failure;
+  }
+
+  async canWrite(): Promise<boolean> {
+    try {
+      const { bavail, bsize } = await statfs(dirname(this.paths.db));
+      if (bavail * bsize < ROOM_TO_WORK) return false;
+      const sql = await openDatabase(this.paths.db, { busyTimeoutMs: 0 });
+      await sql
+        .run("INSERT INTO bot_state (key, value) VALUES ('storage_back_at', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", String(Date.now()))
+        .finally(() => sql.close());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  isWorkingOn(place: Address, within: readonly Address[] = []): boolean {
+    const here = [place, ...within];
+    if (this.#workingChildren(here).length > 0) return true;
     const inputs = this.#agent.runInputs;
     if (!inputs) return false;
     if (this.#touched.has(place)) return true;
-    return inputs.some((submission) => this.#submissionPlaces.get(submission) === place);
+    return inputs.some((submission) => here.some((address) => address === this.#submissionPlaces.get(submission)));
   }
 
-  #workingChildren(place?: Address) {
-    return this.#agent.children.filter((child) => child.since !== undefined && child.stoppedAt === undefined && (place === undefined || child.place === place));
+  #workingChildren(here?: readonly Address[]) {
+    return this.#agent.children.filter((child) => child.since !== undefined && child.stoppedAt === undefined && (here === undefined || here.some((address) => address === child.place)));
   }
 
   #currentAt(place: Address): Address | undefined {
@@ -838,7 +883,8 @@ export class Bot implements WakeTarget {
 
   async deliver(wake: PlaceWake, caller?: TelemetrySpan): Promise<Delivered> {
     const channel = this.#gateway.channels.find((channel) => channel.owns(wake.place.address));
-    const children = await this.#agent.childrenNow(this.#workingChildren(wake.place.address));
+    const here = [wake.place.address, ...wake.events.flatMap(({ thread, message }) => [thread, message]).filter((address) => address !== undefined)];
+    const children = await this.#agent.childrenNow(this.#workingChildren(here));
     const text = renderPlaceWake(wake, await this.#agent.contextStatus(), channel?.me, children, this.#agent.backgroundCommands());
     const event = waitedOn(wake);
     const shows = event ?? (showsWork(this.#gateway, wake.place.address) ? wake.events.at(-1) : undefined);
@@ -856,7 +902,7 @@ export class Bot implements WakeTarget {
     }
     if (shows) {
       const waiting = this.#agent.retry !== undefined;
-      await this.#wantTyping(delivered.submission, wake.place.address, at ?? wake.place.address, shows.at, !waiting);
+      await this.#wantTyping(delivered.submission, wake.place.address, at ?? wake.place.address, shows.at, { now: !waiting });
       if (event && waiting) this.#tellStuck();
     }
     return delivered;
@@ -875,7 +921,7 @@ export class Bot implements WakeTarget {
       ...(person ? { person } : {}),
       ...(timer.set_by === "connection" && timer.source ? { told: timer.source } : {}),
     });
-    if (child?.place) await this.#wantTyping(delivered.submission, child.place, child.at ?? child.place, Date.now());
+    if (child?.place) await this.#wantTyping(delivered.submission, placeOf(this.#gateway, child.place), child.at ?? child.place, Date.now(), { child: child.id });
     return delivered;
   }
 
@@ -892,7 +938,7 @@ export class Bot implements WakeTarget {
       await this.#sql
         .run("UPDATE bot_wakes SET waited = 1 WHERE id = ?", id)
         .catch((error: unknown) => this.#print("could not keep that people wait on a wake", { error: String(error) }));
-      await this.#wantTyping(delivered.submission, place, failure.child.at ?? place, Date.now());
+      await this.#wantTyping(delivered.submission, placeOf(this.#gateway, place), failure.child.at ?? place, Date.now(), { child: failure.child.id });
     }
     return delivered.submission;
   }
@@ -1014,7 +1060,7 @@ export class Bot implements WakeTarget {
     const text = waitingLine(this.#lines(), failing.cause, until, now);
     if (!this.#agent.retry || (await this.#agent.failing())?.since !== failing.since) return;
     for (const [place, answering] of places) {
-      this.#stopTyping(place);
+      this.#stopTyping(placeOf(this.#gateway, place));
       this.#postLine({ sendId: `stuck:${failing.since}:${place}`, place, text, answering, since: failing.since });
     }
   }
@@ -1163,6 +1209,7 @@ export class Bot implements WakeTarget {
     if (showsWork(this.#gateway, place)) return;
     const posted = this.#postedAt.get(place) ?? -Infinity;
     this.#answered(place, (typing) => typing.eventAt < at || typing.wanted <= posted);
+    this.#working.afterSend(place);
   }
 
   async react(message: Address, emoji: string, remove: boolean, trace?: TelemetrySpan): Promise<void> {
@@ -1208,11 +1255,12 @@ export class Bot implements WakeTarget {
       places.add(typing.place);
     }
     for (const place of places) this.#showNewest(place);
+    this.#working.childrenChanged();
   }
 
-  async #wantTyping(submission: string, place: Address, at: Address, eventAt: number, now = false): Promise<void> {
+  async #wantTyping(submission: string, place: Address, at: Address, eventAt: number, { now = false, child }: { now?: boolean; child?: string }): Promise<void> {
     if (this.#typing.has(submission) || this.#ended.has(submission)) return;
-    const typing: Typing = { place, at, eventAt, wanted: Date.now() };
+    const typing: Typing = { place, at, eventAt, wanted: Date.now(), ...(child === undefined ? {} : { child }) };
     this.#typing.set(submission, typing);
     await this.#sql
       .run("INSERT OR IGNORE INTO bot_working (submission, place, at, wanted, event_at) VALUES (?, ?, ?, ?, ?)", submission, place, at, typing.wanted, eventAt)
@@ -1246,7 +1294,7 @@ export class Bot implements WakeTarget {
     let newest: Typing | undefined;
     for (const typing of this.#typing.values()) if (typing.place === place && typing.shown && (!newest || later(typing, newest))) newest = typing;
     if (newest) this.#working.start(place, newest.at, newest.since);
-    else if (!showsWork(this.#gateway, place) || this.#workingChildren(place).length === 0) this.#working.stop(place);
+    else if (!showsWork(this.#gateway, place) || this.#workingChildren([place]).length === 0) this.#working.stop(place);
   }
 
   #followRun(inputs: readonly string[] | undefined): void {
@@ -1377,6 +1425,12 @@ export class Bot implements WakeTarget {
         return { ...status, cache, text: `${renderContext(status)}\n${renderCacheUse(cache)}` };
       },
       "POST /turn-page": async (body: Record<string, unknown>) => this.turnPage(text(body.note, "note")),
+      "GET /tools": async () => ({ tools: await this.#agent.tools() }),
+      "POST /tools/call": async (body: Record<string, unknown>) => {
+        const args = body.arguments ?? {};
+        if (typeof args !== "object" || Array.isArray(args)) throw new Error('"arguments" must be an object');
+        return this.#agent.callTool(randomUUID(), text(body.name, "name"), args as JsonObject);
+      },
       "GET /children": async () => {
         const children = await this.#agent.childrenNow();
         const now = Date.now();
@@ -1438,6 +1492,7 @@ export class Bot implements WakeTarget {
         ...holdsNow(this.#env.availability, this.#lines(), stoppedChildren(this.#agent.children, this.#definition.model)),
         children: this.#workingChildren().length,
         ...(this.#lastError ? { lastError: this.#lastError } : {}),
+        ...(this.failure ? { failure: this.failure.message } : {}),
         ...definitionError(this.paths.definitionError),
         channels: channelStates(this.#gateway),
       };

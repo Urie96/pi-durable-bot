@@ -39,7 +39,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
-import { type SqliteDatabase, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { type SqliteDatabase, SqliteStorage, type SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
 import { openNodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { type BashExecution, createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import { bool, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
@@ -70,6 +70,7 @@ import {
   personWaits,
   WaitInterrupted,
 } from "./children.ts";
+import { AN_APP, AppCalls, type AppTool, appTool, calledByApp, notMade, toldOfApp } from "./app-calls.ts";
 import { type CallPictures, withCallPictures } from "./call-pictures.ts";
 import { BackgroundCommands, BackgroundCommandsDoc, type CommandRecord, type RunningCommand } from "./background.ts";
 import type { KnownSecrets } from "../core/secrets.ts";
@@ -144,14 +145,42 @@ export interface Compaction {
   backgroundTokens?: number;
 }
 
-export type Database = SqliteDatabase;
+export interface Database extends SqliteDatabase {
+  readonly storageError: Error | undefined;
+}
 
-export async function openDatabase(path: string): Promise<Database> {
-  const database = await openNodeSqliteDatabase(path);
+// SQLite says SQLITE_FULL when the disk is full, and SQLITE_IOERR when a read or a write fails otherwise: https://www.sqlite.org/rescode.html
+const STORAGE_ERRORS: ReadonlySet<number> = new Set([10, 13]);
+
+function storageErrorIn(error: unknown): Error | undefined {
+  if (error instanceof AggregateError) return error.errors.map(storageErrorIn).find((each) => each !== undefined);
+  return error instanceof Error && "errcode" in error && STORAGE_ERRORS.has(Number(error.errcode) & 0xff) ? error : undefined;
+}
+
+export async function openDatabase(path: string, options: { busyTimeoutMs?: number } = {}): Promise<Database> {
+  const database = await openNodeSqliteDatabase(path, options);
   // pi's setting, NORMAL, can lose the newest commits when the power goes: https://www.sqlite.org/pragma.html#pragma_synchronous
   // On macOS, fsync leaves them in the drive's cache: https://www.sqlite.org/pragma.html#pragma_fullfsync
   await database.exec("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON");
-  return database;
+  let storageError: Error | undefined;
+  const watched = <T>(work: Promise<T>): Promise<T> =>
+    work.catch((error: unknown) => {
+      storageError ??= storageErrorIn(error);
+      throw error;
+    });
+  return {
+    get storageError() {
+      return storageError;
+    },
+    exec: (sql) => watched(database.exec(sql)),
+    run: (sql, ...params) => watched(database.run(sql, ...params)),
+    runCounted: (sql, ...params) => watched(database.runCounted(sql, ...params)),
+    // Node's get() does not look at how the statement ends, which is where a write is committed: https://github.com/nodejs/node/blob/v24.22.1/src/node_sqlite.cc#L3276
+    get: async <T extends object>(sql: string, ...params: SqliteValue[]) => (await watched(database.all<T>(sql, ...params)))[0],
+    all: (sql, ...params) => watched(database.all(sql, ...params)),
+    transaction: (callback) => watched(database.transaction(callback)),
+    close: () => database.close(),
+  };
 }
 
 const callPictures = (from: CallPictures) =>
@@ -267,8 +296,10 @@ export class Agent {
   #retentions!: CacheRetentions;
   #childExtensions: { add: readonly Extension[]; remove: readonly Extension[] } = { add: [], remove: [] };
   #startChild?: ChildrenTools["start"];
+  #appCalls!: AppCalls;
   #childModel?: (model: string) => Promise<{ model: ModelRef } | { refused: string }>;
   #closing = false;
+  #failure: Error | undefined;
   #unfinishedStops: Stop[] = [];
   #background!: BackgroundCommands;
   #disposeInbox?: () => void;
@@ -450,13 +481,13 @@ export class Agent {
         execute: async (args, api, call) => {
           const screen = options.screen.current();
           if (screen.key === undefined) return { output: text(NO_SCREEN), isError: true };
-          const taken = leases().take(screen.key, {
-            bot: options.screen.bot,
-            name: options.screen.name(),
-            agent: describeAgent(String(api.conversationId)),
-            conversation: String(api.conversationId),
-          });
-          if (!taken.ok) return { output: text(renderBusy(screen, taken.lease, leases().idleMs, options.screen.bot)), isError: true };
+          const app = await calledByApp(api, call);
+          const conversation = app ? `app-call:${api.taskId}` : String(api.conversationId);
+          const taken = leases().take(screen.key, { bot: options.screen.bot, name: options.screen.name(), agent: app ? AN_APP : describeAgent(conversation), conversation });
+          if (!taken.ok) {
+            const busy = renderBusy(screen, taken.lease, leases().idleMs, options.screen.bot);
+            return { output: text(busy), isError: true, ...(app ? notMade(busy) : {}) };
+          }
           try {
             const note = await options.screen.before?.(() => !call.abortSignal?.aborted && taken.held()).catch((error: unknown) => `Pots could not prepare the screen: ${error instanceof Error ? error.message : String(error)}`);
             if (options.screen.before && !taken.held()) {
@@ -467,6 +498,7 @@ export class Agent {
             return await createBashTool({ prepare: environment({ ...screen.env, ...(await childEnv(api.conversationId, () => api.snapshot(Children, ROOT_CONVERSATION_ID, call))) }) }).execute(args, api, call);
           } finally {
             taken.done();
+            if (app) self().#releaseScreen(conversation);
           }
         },
       }),
@@ -670,7 +702,7 @@ export class Agent {
       withdraw: async (submission, conversation = ROOT_CONVERSATION_ID) => {
         await self().#harness.abortSubmission(Number(submission) as SubmissionId, context, conversation);
       },
-      stop: (id) => self().stopChild(id),
+      stop: (id, byApp) => self().stopChild(id, undefined, byApp),
       activity: (conversation) => self().#activity(conversation),
       interrupt: (child) => self().interruptChild(child),
       settled: (conversation) => self().#releaseScreen(conversation),
@@ -687,12 +719,14 @@ export class Agent {
       afterFailed: (reporter) => agent?.crashTests.afterChildFailure?.(reporter),
     });
     const tasks = childrenTools.extension;
+    const appCalls = new AppCalls();
     const childExtensions = { add: [child], remove: [bot] };
     const registry = createRegistry();
     registry.install(fitImages);
     registry.install(coding);
     registry.install(bot);
     registry.install(tasks);
+    registry.install(defineExtension({ name: "app-calls", tasks: [appCalls.task] }));
     registry.install(child);
     registry.install(codemode);
     let servers = mcp();
@@ -736,7 +770,10 @@ export class Agent {
         },
         env: () => (options.scopes ? options.scopes.env({ cwd: options.workspace, shellEnv: options.shellEnv }) : new NodeExecutionEnv({ cwd: options.workspace, shellEnv: options.shellEnv })),
         ...(options.telemetry ? { telemetry: options.telemetry } : {}),
-        onReport: (report) => options.log("pi report", { type: report.kind, error: String(report.error) }),
+        onReport: (report) => {
+          options.log("pi report", { type: report.kind, error: String(report.error) });
+          if (report.kind === "storage_failed" && agent) agent.#failure = report.error instanceof Error ? report.error : new Error(String(report.error));
+        },
       },
       context,
     );
@@ -749,6 +786,7 @@ export class Agent {
     agent.#retentions = retentions;
     agent.#childExtensions = childExtensions;
     agent.#startChild = childrenTools.start;
+    agent.#appCalls = appCalls;
     agent.#childModel = (model) => routineChildModel(models, model);
     if (memory) {
       memory.attach(harness, root);
@@ -888,6 +926,10 @@ export class Agent {
     }
   }
 
+  get failure(): Error | undefined {
+    return this.#failure;
+  }
+
   backgroundCommands(): RunningCommand[] {
     return this.#background.running();
   }
@@ -976,6 +1018,19 @@ export class Agent {
     }
   }
 
+  async tools(): Promise<AppTool[]> {
+    this.#options.mcp?.reload();
+    await this.#options.mcp?.ready("api()", undefined);
+    const { callable } = await this.#root.agent(context);
+    return callable.map(appTool);
+  }
+
+  async callTool(request: string, name: string, args: JsonObject): Promise<JsonValue> {
+    this.#options.mcp?.reload();
+    await this.#options.mcp?.ready(name, undefined);
+    return this.#appCalls.call(this.#harness, request, name, args, context);
+  }
+
   async interruptChild(child: ChildInfo): Promise<string> {
     const before = await this.#activity(Number(child.conversationId) as ConversationId);
     if (before === undefined) return `Could not read what ${child.id} does now, so nothing was interrupted.`;
@@ -1026,11 +1081,12 @@ export class Agent {
     }, context);
   }
 
-  async stopChild(id: string, by?: string): Promise<string> {
+  async stopChild(id: string, by?: string, byApp = false): Promise<string> {
     const found = await this.#root.commit(async (tx) => {
       const state = await tx.doc(Children, ROOT_CONVERSATION_ID);
       const record = Object.hasOwn(state.children, id) ? state.children[id] : undefined;
       if (!record || (by !== undefined && record.parent !== by)) return undefined;
+      if (byApp && record.stoppedAt === undefined) record.stoppedByApp = true;
       const records = [record, ...descendants(state, id).map((below) => state.children[below]!)].filter((each) => !each.stopFinished);
       for (const each of records) {
         for (const reporter of stopOf(state, each).live) {
@@ -1068,7 +1124,9 @@ export class Agent {
     this.#releaseScreen(String(stop.conversationId));
     await this.#root.commit(async (tx) => {
       const record = (await tx.doc(Children, ROOT_CONVERSATION_ID)).children[stop.id];
-      if (record) record.stopFinished = true;
+      if (!record) return;
+      if (record.stoppedByApp) await this.#root.admit(tx, toldOfApp(`app-stop:${stop.id}`, `stopped your child ${stop.id} "${record.title}"]`, Date.now()));
+      record.stopFinished = true;
     }, context);
   }
 
