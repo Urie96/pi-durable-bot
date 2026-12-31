@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import type { Choices } from "./choices.ts";
 
 export type Address = string;
 
@@ -76,6 +77,17 @@ export function nestedOf(authors: readonly (Address | undefined)[], raw: unknown
   if (authors.length === 0) return {};
   const [first] = authors;
   return { nested: { ...(first !== undefined && authors.every((author) => author === first) ? { person: first } : {}), raw } };
+}
+
+export function quietLogger(log: ChannelSink["log"], prefix: string) {
+  const logger = {
+    debug: () => {},
+    info: () => {},
+    warn: (message: string, data?: unknown) => log(`${prefix}: ${message}`, { data: String(data ?? "") }),
+    error: (message: string, data?: unknown) => log(`${prefix}: ${message}`, { data: String(data ?? "") }),
+    child: () => logger,
+  };
+  return logger;
 }
 
 export interface FormOpening {
@@ -203,8 +215,9 @@ export interface ChannelAdapter {
   owns(address: Address): boolean;
   placeOf(address: Address): Address | undefined;
   translate(raw: unknown, receivedAt?: number): Promise<Happening[]>;
-  send(to: Address, text: string, sendId: string, line?: AutomaticLine): Promise<SentMessage>;
-  checkText?(to: Address, text: string, line?: AutomaticLine): string | undefined | Promise<string | undefined>;
+  send(to: Address, text: string, sendId: string, line?: AutomaticLine, choices?: Choices): Promise<SentMessage>;
+  checkText?(to: Address, text: string, line?: AutomaticLine, choices?: Choices): string | undefined | Promise<string | undefined>;
+  buttons?(to: Address, text: string, choices: Choices): true | string;
   findSent?(to: Address, sendId: string, since: number, text?: string, ofOtherSends?: ReadonlySet<Address>): Promise<SentMessage | undefined>;
   canFindSent?(to: Address): boolean;
   readonly repeatsDroppedFor?: number;

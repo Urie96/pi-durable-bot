@@ -93,22 +93,9 @@ describe("signing in to a VNC server", () => {
   it("signs in with the 4096-bit group and generator 5 of recent macOS without holding the event loop", async () => {
     const mac = { user: "Ana Lima", password: "a long Mac password" };
     const server = await vnc({ version: "003.889", security: [SECURITY_ARD, SECURITY_VNC], ...mac, dhGroup: "modp16-g5" });
-    let last = performance.now();
-    let longest = 0;
-    const beat = setInterval(() => {
-      const now = performance.now();
-      longest = Math.max(longest, now - last);
-      last = now;
-    }, 5);
-    try {
-      const started = performance.now();
-      await readDesktopLayout({ port: server.port, user: mac.user, password: Buffer.from(mac.password), passwordFile: "vnc.env", requireApple: async () => {} });
-      expect(performance.now() - started).toBeLessThan(5_000);
-    } finally {
-      clearInterval(beat);
-    }
+    await readDesktopLayout({ port: server.port, user: mac.user, password: Buffer.from(mac.password), passwordFile: "vnc.env", requireApple: async () => {} });
     expect(server.connections.at(-1)).toMatchObject({ type: SECURITY_ARD, signedIn: true });
-    expect(longest).toBeLessThan(250);
+    expect(server.connections.at(-1)!.turnsBeforeAnswer).toBeGreaterThan(10);
   });
 
   it("says what is wrong, in words for the bot", async () => {
@@ -587,7 +574,6 @@ describe("the desktop page", () => {
       resizable: true,
       size: { width: 1280, height: 800 },
       mine: false,
-      madeFor: null,
     };
     const html = renderDesktopPage(view, "Ada <x>", { lang: "en", quickTunnel: true, remote: "linux" });
     expect(html).not.toContain("<script>alert");
@@ -603,7 +589,7 @@ describe("the desktop page", () => {
     expect(pots).not.toContain("Pots&#39;s");
     expect(renderDesktopPage(view, "Ada", { lang: "en", quickTunnel: false, remote: "linux" })).toContain("<title>Ada&#39;s desktop</title>");
     const secret = { id: "S1", file: "slack.env", keys: ["SLACK_BOT_TOKEN"], text: "", expiresAt: 3_600_000, state: "open" as const };
-    expect(renderSecretForm(secret, "Pots", { quickTunnel: false, now: 0 })).toContain("in the secrets folder on Pots&#39; computer.");
+    expect(renderSecretForm(secret, "Pots", { lang: "en", quickTunnel: false, now: 0 })).toContain("in the secrets folder on Pots&#39; computer.");
     const headers = desktopHeaders(["pages.example.test", "bad host/x", undefined]);
     expect(headers["content-security-policy"]).toBe(
       "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss://pages.example.test ws://pages.example.test; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",

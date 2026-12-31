@@ -11,6 +11,7 @@ import type { SocketHandlers } from "../src/channels/teams/sdk.ts";
 import { type ChannelHttp, type ChannelRequest, type ChannelResponse, type ChannelSink, type ConnectionChange, type Happening, MAY_HAVE_BEEN_SENT } from "../src/core/channel.ts";
 import { DROPPED, FakeTeams, NO_ANSWER, Reply } from "./support/teams.ts";
 import { trackPresses } from "./support/buttons.ts";
+import { fastClock } from "./support/fast-clock.ts";
 import { WAIT_MS } from "./support/limits.ts";
 import { missedSince } from "./support/missed.ts";
 import { type Unreachable, unreachable } from "./support/unreachable.ts";
@@ -656,7 +657,7 @@ describe("Teams: sending", () => {
     });
   });
 
-  it("refuses a text over the limit, never cuts it, and finds no sent message by its send ID", async () => {
+  it("refuses a text over the limit and never cuts it", async () => {
     const { channel, fake } = await connect();
     const long = "x".repeat(28_001);
     expect(channel.checkText(`teams:#${CHAT}`, long)).toMatch(/about 28000 bytes/);
@@ -809,6 +810,71 @@ describe("Teams: sending", () => {
     const [own] = await translated(connected.channel, connected.events);
     expect(own).toMatchObject({ kind: "message", fromMe: true, message: `teams:#${CHAT}/1731800000400` });
     expect(said).toEqual([`teams:#${CHAT} after 0`]);
+  });
+});
+
+describe("Teams: choices", () => {
+  const ask = "发吗？\n\n- 草稿 A\n- 草稿 B\n\n**周五**前要定";
+  const choices = ["发", "改一下", "不发"];
+  const buttons = choices.map((choice, index) => ({ type: "Action.Execute", title: choice, verb: `once:choice:${index + 1}`, data: { choice } }));
+  const card = (actions: unknown[]) => ({ contentType: "application/vnd.microsoft.card.adaptive", content: { type: "AdaptiveCard", version: "1.5", body: [], actions } });
+
+  it("posts them as buttons on a card under the text, each naming its choice, and logs the whole text", async () => {
+    const { sockets, channel, fake } = await connect();
+    await sockets.send(activity({ id: "1731800000003", from: BOB }));
+    fake.route("POST", "/teams/v3/conversations/([^/]+)/activities", () => ({ id: "1731800000100" }));
+    expect(channel.buttons(`teams:#${CHAT}`, "Which?", choices)).toBe(true);
+    const sent = await channel.send(`teams:#${CHAT}`, `${ask} <teams:@aad-bob>`, "s1", undefined, choices);
+    expect(fake.requested("POST", "/teams/v3/conversations/.*/activities")[0]!.body).toEqual({
+      type: "message",
+      text: `${ask} <at>Bob</at>`,
+      textFormat: "markdown",
+      entities: [{ type: "mention", text: "<at>Bob</at>", mentioned: { id: BOB.id, name: "Bob" } }],
+      attachments: [card(buttons)],
+    });
+    expect(await channel.translate(sent.raw)).toMatchObject([{ kind: "message", fromMe: true, sendId: "s1", text: `${ask} <teams:@aad-bob>` }]);
+  });
+
+  it("says why more than 6, or buttons that would take the message past Teams' size, go as a numbered list, and counts the buttons in that size", async () => {
+    const { channel, fake } = await connect();
+    const seven = ["1", "2", "3", "4", "5", "6", "7"];
+    expect(channel.buttons(`teams:#${CHAT}`, "Which?", seven.slice(0, 6))).toBe(true);
+    expect(channel.buttons(`teams:#${CHAT}`, "Which?", seven)).toBe("Teams shows at most 6 buttons on a card");
+    const near = "x".repeat(27_900);
+    expect(channel.checkText(`teams:#${CHAT}`, near)).toBeUndefined();
+    expect(channel.buttons(`teams:#${CHAT}`, near, choices)).toBe("with the buttons, the message would pass Teams' 28000 bytes");
+    expect(channel.checkText(`teams:#${CHAT}`, near, undefined, choices)).toMatch(/^Teams allows about 28000 bytes in one message; this one has \d+, its buttons included\./);
+    await expect(channel.send(`teams:#${CHAT}`, near, "s1", undefined, choices)).rejects.toThrow(/its buttons included/);
+    expect(fake.requests).toEqual([]);
+  });
+
+  it("wakes on the first press with the choice and who made it, shows it on the card, takes no later press, and keeps the whole text", async () => {
+    const message = `teams:#${CHAT}/1731800000100`;
+    let own: unknown;
+    const { sockets, channel, sink, events, fake } = await connect({ logged: (address) => (address === message && own ? [own] : []) });
+    const presses = trackPresses(sink);
+    const path = `/teams/v3/conversations/${CHAT}/activities/1731800000100`;
+    fake.route("POST", "/teams/v3/conversations/([^/]+)/activities", () => ({ id: "1731800000100" }));
+    fake.route("PUT", path, () => ({ id: "1731800000100" }));
+    const sent = await channel.send(`teams:#${CHAT}`, ask, "s1", undefined, choices);
+    [{ raw: own }] = await channel.translate(sent.raw);
+    const press = (id: string, from: typeof ALICE, index: number) => {
+      const { title: _title, ...action } = buttons[index]!;
+      return activity({ type: "invoke", name: "adaptiveCard/action", id, from, replyToId: "1731800000100", value: { action, trigger: "manual" } });
+    };
+    expect((await sockets.send(press("f:1", ALICE, 1), true)).body.value).toBe("OK");
+    await until(() => events.some((event) => event.id.startsWith("edited:")));
+    expect((await sockets.send(press("f:2", BOB, 0), true)).body.value).toBe("OK");
+    expect(presses).toEqual([message, message]);
+    expect(fake.requested("PUT", path).map((request) => request.body)).toEqual([
+      { type: "message", text: ask, textFormat: "markdown", attachments: [card([{ ...buttons[0], isEnabled: false }, { ...buttons[1], title: "✓ 改一下 — Alice", isEnabled: false }, { ...buttons[2], isEnabled: false }])] },
+    ]);
+    const happenings = await translated(channel, events);
+    expect(happenings.filter((happening) => happening.kind === "interaction")).toMatchObject([
+      { message, person: { name: "Alice" }, text: "clicked card button (verb choice:2)\nchoice: 改一下" },
+      { message, person: { name: "Bob" }, text: "clicked card button (verb choice:1)\nchoice: 发" },
+    ]);
+    expect(happenings.filter((happening) => happening.kind === "edit")).toMatchObject([{ message, fromMe: true, text: ask }]);
   });
 });
 
@@ -1069,26 +1135,39 @@ describe("Teams: backfill", () => {
   });
 
   it("stop ends a backfill that waits for Graph, and its tries, at once", async () => {
-    const { channel, fake, sink, events } = await connect({ state, places: [`teams:#${CHAT}`] });
+    const timeouts = { retry: 10_000 };
+    const { channel, fake, sink, events } = await connect({ state, places: [`teams:#${CHAT}`], endpoints: { timeouts } });
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => new Reply(503, { error: { code: "ServiceUnavailable", message: "busy" } }));
-    const running = channel.backfill(sink, missedSince(1731800000000).missed);
-    await until(() => fake.requests.length > 0);
-    const stopping = Date.now();
-    await channel.stop();
-    await running;
-    expect(Date.now() - stopping).toBeLessThan(2000);
-    const tried = fake.requests.length;
-    await sleep(1500);
-    expect(fake.requests.length).toBe(tried);
+    const clock = fastClock();
+    try {
+      const running = channel.backfill(sink, missedSince(1731800000000).missed);
+      await clock.until(() => fake.requests.length >= 2, 1, "Graph asked again");
+      await channel.stop();
+      await running;
+      const tried = fake.requests.length;
+      await vi.advanceTimersByTimeAsync(timeouts.retry);
+      expect(fake.requests.length).toBe(tried);
+    } finally {
+      clock.end();
+    }
     expect(events).toEqual([]);
   });
 
   it("a token that does not come is bounded by the request's time, as the request is", async () => {
-    const { channel, fake } = await connect({ endpoints: { token: () => new Promise<string>(() => {}), timeouts: { request: 200, retry: 500 } } });
+    const timeouts = { request: 200, retry: 500 };
+    const { channel, fake } = await connect({ endpoints: { token: () => new Promise<string>(() => {}), timeouts } });
     fake.route("POST", "/teams/v3/conversations/.*/activities", () => ({ id: "1731800000200" }));
-    const started = Date.now();
-    await expect(channel.send(`teams:#${CHAT}`, "hi", "s1")).rejects.toThrow(/^Teams did not answer within 1 s; tried for \d+ s, then gave up$/);
-    expect(Date.now() - started).toBeLessThan(3000);
+    const clock = fastClock();
+    try {
+      let failure: string | undefined;
+      void channel.send(`teams:#${CHAT}`, "hi", "s1").catch((error: Error) => void (failure = error.message));
+      await vi.advanceTimersByTimeAsync(timeouts.retry - 1);
+      expect(failure).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(timeouts.request + 1);
+      expect(failure).toMatch(/^Teams did not answer within 1 s; tried for \d+ s, then gave up$/);
+    } finally {
+      clock.end();
+    }
     expect(fake.requests).toEqual([]);
   });
 

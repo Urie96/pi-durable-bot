@@ -14,12 +14,21 @@ const send = Command.make(
     to: Argument.String("address").pipe(Argument.withDescription("A place, thread, message (reply in its thread) or person (DM).")),
     text: Argument.String("text").pipe(Argument.withDescription('The text, or "-" to read it from standard input.')),
     id: Flag.String("id").pipe(Flag.optional, Flag.withDescription("A send ID. A message with the same ID is sent once.")),
+    choice: Flag.String("choice").pipe(
+      Flag.atLeast(0),
+      Flag.withDescription("A short answer, as a button under the message, or in a numbered list where the chat app shows no buttons. Give one --choice for each."),
+    ),
     bot,
   },
   (input) =>
     Effect.gen(function* () {
       const id = yield* resolveBot(input.bot);
-      const body = { to: input.to, text: textOrStdin(input.text), ...(Option.isSome(input.id) ? { id: input.id.value } : {}) };
+      const body = {
+        to: input.to,
+        text: textOrStdin(input.text),
+        ...(Option.isSome(input.id) ? { id: input.id.value } : {}),
+        ...(input.choice.length ? { choices: input.choice } : {}),
+      };
       yield* printResult(yield* control(id, "POST", "/send", body));
     }),
 ).pipe(Command.withDescription("Send a message."));
@@ -97,12 +106,12 @@ const context = Command.make("context", { bot }, (input) =>
   }),
 ).pipe(Command.withDescription("How much of the context window the conversation uses."));
 
-const turnPage = Command.make("turn-page", { note: Flag.String("note").pipe(Flag.withDescription("A message to yourself in the new context.")), bot }, (input) =>
+const turnPage = Command.make("turn-page", { bot }, (input) =>
   Effect.gen(function* () {
     const id = yield* resolveBot(input.bot);
-    yield* printResult(yield* control(id, "POST", "/turn-page", { note: input.note }));
+    yield* printResult(yield* control(id, "POST", "/turn-page"));
   }),
-).pipe(Command.withDescription("Start a fresh context. Write notes.md first."));
+).pipe(Command.withDescription("Start a fresh context, which begins with notes.md."));
 
 const children = Command.make(
   "children",

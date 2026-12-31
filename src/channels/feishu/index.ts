@@ -6,6 +6,7 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { setTimeout as sleep } from "node:timers/promises";
 import { EventDispatcher, type HttpInstance, type HttpRequestOptions, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
 import { type Address, type AutomaticLine, type ChannelAdapter, type ChannelConfig, type ChannelEnv, type ChannelSink, type FileInfo, type Happening, type MissedMessages, NotSent, type PersonInfo, type PlaceInfo, type SavedStarts, type SentMessage, Unclear, type WorkingSign } from "../../core/channel.ts";
+import { type Choices, choiceId } from "../../core/choices.ts";
 import { expandHome, readSecrets, writeState } from "../../core/env-file.ts";
 import { onceId } from "../../core/forms.ts";
 import { keepLineBreaks } from "../markdown.ts";
@@ -104,6 +105,13 @@ interface State {
 const DOMAINS: Record<string, string> = { feishu: "https://open.feishu.cn", lark: "https://open.larksuite.com" };
 /** Feishu's limit for the request body of a post or a card; a text's is 150 KB: https://open.feishu.cn/document/server-docs/im-v1/message/create */
 const MAX_POST_BYTES = 30 * 1024;
+/**
+ * A card holds at most 200 elements and components: https://open.feishu.cn/document/feishu-cards/card-json-v2-structure
+ * Its markdown and column set are 2 of them, and each choice's column, button and plain_text 3.
+ */
+const MAX_BUTTONS = Math.floor((200 - 2) / 3);
+/** https://open.feishu.cn/document/feishu-cards/card-json-v2-components/interactive-components/button */
+const MAX_BUTTON_TEXT = 100;
 const REMEMBER_MESSAGES = 20_000;
 /** The bot's sign on a reply it works on. Feishu's own plugin uses the same one: https://www.npmjs.com/package/@larksuite/openclaw-lark */
 const TYPING = "Typing";
@@ -178,14 +186,12 @@ function baseUrl(config: ChannelConfig): string {
 class FeishuError extends NotSent {
   readonly status: number;
   readonly code: number | undefined;
-  readonly feishuMessage: string;
   readonly retryAfter: number | undefined;
 
   constructor(what: string, status: number, code: number | undefined, msg: string, extra: string, retryAfter?: number) {
     super(`Feishu ${what}: HTTP ${status}${code !== undefined ? `, code ${code}` : ""}: ${msg}${extra}${explain(code)}`);
     this.status = status;
     this.code = code;
-    this.feishuMessage = msg;
     this.retryAfter = retryAfter;
   }
 }
@@ -202,7 +208,7 @@ const notForBot = (error: unknown) => error instanceof FeishuError && error.code
 const isQuota = (error: unknown) => error instanceof FeishuError && error.code === QUOTA_CODE;
 const appOperator = (event: { operator_type?: string; app_id?: string; user_id?: UserId }) => event.operator_type === "app" || (event.operator_type === undefined && !!event.app_id && !event.user_id?.open_id);
 
-export class FeishuChannel implements ChannelAdapter {
+class FeishuChannel implements ChannelAdapter {
   readonly id: string;
   readonly #secrets: string;
   readonly #base: string;
@@ -1047,9 +1053,15 @@ export class FeishuChannel implements ChannelAdapter {
     await sink.receive(id, { source: "history", message: full } satisfies Raw);
   }
 
-  checkText(to: Address, text: string, line?: AutomaticLine): string | undefined {
+  buttons(to: Address, text: string, choices: Choices): true | string {
+    if ("doc" in this.#parse(to)) return "a Feishu document comment has no buttons";
+    if (choices.length > MAX_BUTTONS || choices.some((choice) => choice.length > MAX_BUTTON_TEXT)) return `a Feishu card holds at most ${MAX_BUTTONS} buttons, each of at most ${MAX_BUTTON_TEXT} characters`;
+    return tooLarge(this.#body(text, choices)) ? "with the buttons, the message would pass Feishu's 30 KB" : true;
+  }
+
+  checkText(to: Address, text: string, line?: AutomaticLine, choices?: Choices): string | undefined {
     const parsed = this.#parse(to);
-    if (!("doc" in parsed)) return tooLarge(this.#postBody(text));
+    if (!("doc" in parsed)) return tooLarge(this.#body(text, choices));
     if (!this.#commentOf(to, line)) return `${to} is a document: send to a comment in it, ${to}/<comment ID>`;
     return commentTooLong(commentElements(text, this.#mentionPattern()));
   }
@@ -1100,11 +1112,12 @@ export class FeishuChannel implements ChannelAdapter {
    * A post's md element takes CommonMark and GFM, tables too:
    * https://open.feishu.cn/document/server-docs/im-v1/message-content-description/create_json
    * Requests with the same uuid send at most one message within an hour: https://open.feishu.cn/document/server-docs/im-v1/message/create
+   * With choices it sends a card, whose markdown names a person as <at id=…></at>: https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/rich-text
    */
-  async send(to: Address, text: string, sendId: string, line?: AutomaticLine): Promise<SentMessage> {
+  async send(to: Address, text: string, sendId: string, line?: AutomaticLine, choices?: Choices): Promise<SentMessage> {
     const inComment = this.#commentOf(to, line);
     if (inComment) return this.#sendComment(inComment, text, sendId);
-    const body = this.#postBody(text);
+    const body = this.#body(text, choices);
     const refused = tooLarge(body);
     if (refused) throw new NotSent(refused);
     const uuid = createHash("sha256").update(sendId).digest("base64url").slice(0, 40);
@@ -1126,7 +1139,7 @@ export class FeishuChannel implements ChannelAdapter {
     if (typeof message.message_id !== "string" || !message.message_id) throw new Error("Feishu's answer to the send has no message ID");
     const chat = message.chat_id ?? ("chat" in parsed ? parsed.chat : undefined);
     if (!chat) throw new Error("Feishu did not say which chat the message went to");
-    const sent = { ...message, chat_id: chat };
+    const sent = cardAsSent({ ...message, chat_id: chat }, body.content);
     this.#rememberMessage(sent.message_id, chat);
     if ("user" in parsed) {
       this.#state.dms[parsed.user] = chat;
@@ -1135,7 +1148,16 @@ export class FeishuChannel implements ChannelAdapter {
     return { message: this.message(chat, sent.message_id), place: this.place(chat), raw: { source: "sent", sendId, message: sent } satisfies Raw };
   }
 
-  #postBody(text: string): { msg_type: "post"; content: string } {
+  #body(text: string, choices?: Choices): { msg_type: "post" | "interactive"; content: string } {
+    if (choices) {
+      const markdown = keepLineBreaks(text.replace(this.#mentionPattern(), (_whole, id: string) => `<at id=${id}></at>`));
+      const buttons = choices.map((choice, index) => ({
+        tag: "column",
+        elements: [{ tag: "button", text: { tag: "plain_text", content: choice }, behaviors: [{ type: "callback", value: { id: choiceId(index), choice } }] }],
+      }));
+      const card = { schema: "2.0", config: { update_multi: true }, body: { elements: [{ tag: "markdown", content: markdown }, { tag: "column_set", flex_mode: "flow", columns: buttons }] } };
+      return { msg_type: "interactive", content: JSON.stringify(card) };
+    }
     const mentioned = text.replace(this.#mentionPattern(), (_whole, id: string) => `<at user_id="${id}">${escapeHtml(this.#state.people[id]?.name ?? "")}</at>`);
     const content = { zh_cn: { content: [[{ tag: "md", text: keepLineBreaks(mentioned) }]] } };
     return { msg_type: "post", content: JSON.stringify(content) };
@@ -1398,8 +1420,7 @@ export class FeishuChannel implements ChannelAdapter {
     }
     if (!message?.message_id || !message.chat_id) return;
     if (edited) message = { ...message, updated: true };
-    // By default Feishu gives a card in its received shape, not the card JSON that was sent: https://open.feishu.cn/document/server-docs/im-v1/message-content-description/message_content
-    if (message.msg_type === "interactive" && typeof params.content === "string") message = { ...message, body: { content: params.content } };
+    message = cardAsSent(message, params.content);
     const chat: string = message.chat_id!;
     this.#rememberMessage(message.message_id, chat);
     const eventId =
@@ -1665,7 +1686,7 @@ function messageText(type: string, c: any, people: (id: string) => string | unde
     case "sticker":
       return "(sticker)";
     case "interactive":
-      return cardText(c);
+      return cardText(c, people);
     case "share_chat":
       return `(shared a group: ${c.chat_id ?? "?"})`;
     case "share_user":
@@ -1766,6 +1787,11 @@ function onceValue(value: any): string | undefined {
   return onceId(typeof value === "string" ? value : value?.id);
 }
 
+/** By default Feishu gives a card in its received shape, not the card JSON that was sent: https://open.feishu.cn/document/server-docs/im-v1/message-content-description/message_content */
+function cardAsSent(message: ApiMessage, content: unknown): ApiMessage {
+  return message.msg_type === "interactive" && typeof content === "string" ? { ...message, body: { content } } : message;
+}
+
 function answeredCard(card: any, id: string, by: string): unknown {
   let found = false;
   const mark = (node: any): void => {
@@ -1791,7 +1817,7 @@ function answeredCard(card: any, id: string, by: string): unknown {
   return card;
 }
 
-function cardText(c: any): string {
+function cardText(c: any, people: (id: string) => string | undefined): string {
   const parts: string[] = [];
   const title = c?.header?.title?.content ?? c?.title;
   if (typeof title === "string" && title) parts.push(`**${title}**`);
@@ -1800,12 +1826,17 @@ function cardText(c: any): string {
     if (!node || typeof node !== "object") return;
     const item = node as Record<string, unknown>;
     if ((item.tag === "plain_text" || item.tag === "lark_md" || item.tag === "markdown" || item.tag === "text") && typeof item.content === "string") {
-      parts.push(item.content);
+      const named = item.content.replace(/<at id=([^>\s]+)><\/at>/g, (_whole, id: string) => (id === "all" ? "@all" : people(id) ? `@${people(id)}` : id));
+      parts.push(named.replace(/ {2}(?=\r?\n)/g, ""));
       return;
     }
-    // A received card has text, a, button and at elements with their text: https://open.feishu.cn/document/server-docs/im-v1/message-content-description/message_content
-    if (item.tag === "button" && typeof item.text === "string") {
-      parts.push(`[button: ${item.text}]`);
+    /*
+     * A received card has text, a, button and at elements with their text: https://open.feishu.cn/document/server-docs/im-v1/message-content-description/message_content
+     * A sent card's button has a plain_text: https://open.feishu.cn/document/feishu-cards/card-json-v2-components/interactive-components/button
+     */
+    const label = item.tag === "button" ? (typeof item.text === "string" ? item.text : (item.text as { content?: unknown } | undefined)?.content) : undefined;
+    if (typeof label === "string") {
+      parts.push(`[button: ${label}]`);
       return;
     }
     if (item.tag === "at" && typeof item.user_name === "string") {
@@ -1995,7 +2026,7 @@ async function uploadForm(params: Record<string, unknown>): Promise<FormData | u
 
 function readState(file: string): State {
   try {
-    const value = JSON.parse(readFileSync(file, "utf8")) as Partial<Omit<State, "typing"> & { typing: State["typing"] | Address[] }>;
+    const value = JSON.parse(readFileSync(file, "utf8")) as Partial<State>;
     return {
       chats: value.chats ?? {},
       docs: value.docs ?? {},
@@ -2003,7 +2034,7 @@ function readState(file: string): State {
       dms: value.dms ?? {},
       messages: value.messages ?? {},
       reactions: value.reactions ?? {},
-      typing: Array.isArray(value.typing) ? Object.fromEntries(value.typing.map((at) => [at, 0])) : value.typing ?? {},
+      typing: value.typing ?? {},
       typingQuotaUntil: value.typingQuotaUntil ?? 0,
     };
   } catch {

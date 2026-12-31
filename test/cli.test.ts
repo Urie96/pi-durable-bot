@@ -107,13 +107,12 @@ for (const socket of ${JSON.stringify([join(home, "gateway.sock"), botPaths(pal)
       writeFileSync(pid, `${process_.pid}\n`);
       const minuteAgo = new Date(Date.now() - 60_000);
       utimesSync(pid, minuteAgo, minuteAgo);
-      const started = Date.now();
       const result = await gateway.run(["init", "--link"], { env: { POTS_HOME: home, HOME: join(home, "user"), PI_CODING_AGENT_DIR: join(home, "pi"), LC_ALL: "en_US.UTF-8" } });
       expect(result.stdout).toContain("The Pots service that runs is older than this pots command");
+      expect(result.stdout).not.toContain("The Pots service is starting.");
       expect(result.stderr).toContain("run pots service restart, then pots init again");
       expect(result.stderr).not.toContain("--yes");
       expect(result.status).toBe(1);
-      expect(Date.now() - started).toBeLessThan(20_000);
     } finally {
       process_.kill();
     }
@@ -148,6 +147,38 @@ createServer((req, res) => {
         "Still downloading cloudflared, the program that makes the link (24 of 38 MB). A slow connection needs some minutes for it.",
       ]);
       expect(result.stdout).toContain("  https://made.trycloudflare.com/i/token/\n");
+    } finally {
+      process_.kill();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("pots page desktop waits while a program it needs downloads, says how far it is, and then gives the link", async () => {
+    const home = join(gateway.home, "downloading-home");
+    const pal = join(home, "bots", "pal");
+    mkdirSync(pal, { recursive: true });
+    writeFileSync(join(pal, "bot.json"), "{}");
+    const still = ["still downloading UltraVNC, Pots' VNC server (6 of 17 MB)", "still downloading cloudflared, the program that makes the link (12 of 38 MB)"];
+    const fake = join(home, "bot.mjs");
+    writeFileSync(
+      fake,
+      `import { createServer } from "node:http";
+const still = ${JSON.stringify(still)};
+let asked = 0;
+createServer((req, res) => {
+  const answer = asked < still.length ? { ok: false, error: still[asked++], code: "downloading" } : { ok: true, result: { link: "D3", url: "https://made.trycloudflare.com/d/token/", via: "quick-tunnel" } };
+  res.writeHead(answer.ok ? 200 : 400).end(JSON.stringify(answer));
+}).listen(${JSON.stringify(botPaths(pal).socket)});
+`,
+    );
+    const process_ = spawn(process.execPath, [fake], { stdio: "ignore" });
+    try {
+      await waitFor(() => existsSync(botPaths(pal).socket));
+      const result = await gateway.run(["page", "desktop", "--text", "Sign in, then press Done", "--bot", "pal"], {
+        env: { POTS_HOME: home, HOME: join(home, "user"), PI_CODING_AGENT_DIR: join(home, "pi"), LC_ALL: "en_US.UTF-8" },
+      });
+      expect(result.stderr).toBe(still.map((line) => `${line}\n`).join(""));
+      expect(JSON.parse(result.stdout)).toEqual({ link: "D3", url: "https://made.trycloudflare.com/d/token/", via: "quick-tunnel" });
+      expect(result.status).toBe(0);
     } finally {
       process_.kill();
     }
@@ -380,7 +411,21 @@ createServer((req, res) => {
         ? /^Prompt cache: no model requests in this context yet\.$/
         : /^Prompt cache in this context: \d+ requests?, \d+k input tokens, 80% read from the cache, \$0\.0000\. 0 requests read less than half from the cache: \$0\.0000\.$/,
     );
-    expect(JSON.parse(await pots("turn-page", "--note", "a fresh start"))).toEqual({ notesChars: 0 });
+    expect(JSON.parse(await pots("turn-page"))).toEqual({ notesChars: 0 });
+  });
+
+  it("turns the page only when the list is short enough, and says why it did not", async () => {
+    const notes = join(gateway.botDir, "notes.md");
+    writeFileSync(notes, `${"x".repeat(12001)}\n`);
+    expect(await fails("turn-page")).toBe(
+      `ERROR\n  the page has not turned: ${notes} has 12001 characters, and a page turns with at most 12000. One line for each open thing, its name and where it was talked about; take out what is done, and what a line says of how a thing stands.`,
+    );
+    expect(readFileSync(notes, "utf8")).toHaveLength(12002);
+    writeFileSync(notes, `${"y".repeat(12000)}\n`);
+    expect(JSON.parse(await pots("turn-page"))).toEqual({ notesChars: 12000 });
+    writeFileSync(notes, `- 🗓 ${"z".repeat(11_992)}\r\n- a\r\n`);
+    expect(JSON.parse(await pots("turn-page"))).toEqual({ notesChars: 12000 });
+    rmSync(notes);
   });
 
   it("talks to the bot in its terminal channel", async () => {
@@ -419,7 +464,7 @@ createServer((req, res) => {
     expect(await fails("send", "test:#general", "hi", "--bot", "nope")).toBe(`ERROR\n  there is no bot "nope" in ${join(gateway.home, "bots")}`);
     expect(await fails("send", "nope:#x", "hi")).toBe('ERROR\n  no channel for address "nope:#x". Copy addresses from a wake message or the log.');
     expect(await fails("send", "test:#general", "  ")).toBe("ERROR\n  text is empty");
-    expect(await fails("turn-page")).toBe("ERROR\n  Missing required flag: --note");
+    expect(await fails("react")).toBe("ERROR\n  Missing required argument: message");
   });
 
   it("says what went wrong also when its code did not expect it, not ending without a word", async () => {
