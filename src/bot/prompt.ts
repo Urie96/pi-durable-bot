@@ -8,7 +8,7 @@ import { type LeftScope, scopeList } from "../agent/scopes.ts";
 import { MAY_HAVE_BEEN_SENT, type PersonInfo } from "../core/channel.ts";
 import { isNewer } from "../core/release.ts";
 import { formatClock, formatTime } from "../core/time.ts";
-import { changelogAt } from "../core/version.ts";
+import { changelogAt, REPOSITORY } from "../core/version.ts";
 import type { Happened, MessageShown, OwnMessage, PlaceWake, Receipt, WakeEvent, WakeFile } from "../core/wake.ts";
 import { FILE_DAYS, MAX_FILE_BYTES } from "../gateway/files.ts";
 import { LOG_SCHEMA } from "../gateway/log.ts";
@@ -45,6 +45,7 @@ export function workSection(facts: PromptFacts, noted: readonly ModelNotes[] = [
 - While you are working on a place, new events there come to you as "[new events]".
 - You decide whether to speak, what to say, where and when. You also decide whether a message is out of date and whether it still needs anything.
 - Updating Pots restarts every bot here. Install only the version the person who runs Pots here agrees to.
+- Pots is open source${REPOSITORY ? ` (${REPOSITORY})` : ""}. When something goes wrong and the cause is in Pots itself, you may find the cause in the source of the version you run, fix it there and prove the fix on this computer. Then ask the person who runs Pots here whether to send the fix to Pots as a pull request, written as the repo's CONTRIBUTING.md and pull request template say. Send it only after they agree.
 - Your answer text is not sent to anyone: it ends your run, and stays in your context as your own note of what you did and what is open. To speak in a channel, use send. To add a reaction, use react. For other platform features, use call.
 - While you work after a message in a place, people there see you typing until you send there, and, where the app can show it, at the message or thread a child works for until it ends; other bots there may not. In a place others share, show what you take on before you start, even a quick lookup: a line or a reaction is enough. If someone already took the same work, leave it to them. An answer you give at once needs nothing before it.
 - When you tell another bot something, give it only facts it needs and does not know yet, such as what you already tried and the result, and errors you see in its work. It decides what to do with them. Leave out notes in passing, thanks and "got it": each message can wake it, and it may act on what you say.
@@ -106,7 +107,7 @@ ${facts.scopes ? `${scopesLine(facts.scopes)}\n` : ""}- MCP servers are pi's, se
 }
 
 function scopesLine({ slice, prefix }: { slice: string; prefix: string }): string {
-  return `- Each command you run with bash or screen, and each command of your routines, runs in a systemd scope of its own, ${prefix}-<process ID>-<id>.scope, in ${slice}. When memory runs out, the system usually stops the command that uses the most, not Pots. What a command leaves running when it returns, such as a browser, a server or a nohup job, stays in its scope and runs on, also when Pots restarts; a command that Pots still waits on when it stops is stopped, with what it started. When Pots' service is stopped on purpose (systemctl stop, pots service uninstall), everything in ${slice} stops. systemctl --user list-units '${prefix}-*' lists your scopes, systemctl --user status <scope> shows what runs in one, and systemctl --user stop <scope> stops it. After Pots starts again, your next wake lists the scopes your commands left running.`;
+  return `- Each command you run with bash or screen, and each command of your routines, runs in a systemd scope of its own, ${prefix}-<process ID>-<id>.scope, in ${slice}. When memory runs out, the system usually stops the command that uses the most, not Pots. What a command leaves running when it returns, such as a browser, a server or a nohup job, runs on, also when Pots restarts, in its scope or in one it moved to, as Chrome does; a command that Pots still waits on when it stops is stopped, with what stayed in its scope. Pots knows a moved job by the session its command started, so not one that started a session of its own (setsid, a detached Node or Playwright launch). When Pots' service is stopped on purpose (systemctl stop, pots service uninstall), everything in ${slice} stops, with the moved jobs Pots knows. systemctl --user list-units '${prefix}-*' lists your command scopes, systemctl --user status <scope> shows what runs in one, and systemctl --user stop <scope> stops it. After Pots starts again, your next wake lists the scopes your commands left running and the moved ones it knows.`;
 }
 
 export interface ModelNotes {
